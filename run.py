@@ -1571,17 +1571,19 @@ if __name__ == '__main__':
         else:
             nbhd_radius = args.neighborhood_radius
         nbhd, cases, cntrls = get_nbhd_info(df_rvas, args.uniprot_id, args.aa_pos, args.reference_dir, nbhd_radius, args.pae_cutoff, mutation_rate_mode)
-        if not mutation_rate_mode:
-            df_nbhd = pd.concat([cases, cntrls], ignore_index=True)
-            df_nbhd.to_csv(f'{args.uniprot_id}_{args.aa_pos}_nbhd_variants.tsv', sep='\t', index=False)
-        else:
-            cases.to_csv(f'{args.uniprot_id}_{args.aa_pos}_nbhd_variants.tsv', sep='\t', index=False)
+        out_dir = args.results_dir or '.'
+        os.makedirs(out_dir, exist_ok=True)
+        out_path = os.path.join(out_dir, f'{args.uniprot_id}_{args.aa_pos}_nbhd_variants.tsv')
+        # In mutation-rate mode there is no control cohort, so the file holds the cases only.
+        pd.concat([cases] if cntrls is None else [cases, cntrls], ignore_index=True) \
+            .to_csv(out_path, sep='\t', index=False)
         print('Residues in neighborhood:')
         print(nbhd)
         print('Case Variants in neighborhood:')
         print(cases)
         print('Control Variants in neighborhood:')
-        print(cntrls)
+        print('Mutation rate model used: no control variants to report' if cntrls is None else cntrls)
+        print(f'Variants written to {out_path}')
         did_nothing = False
     
     elif args.cct is not None:

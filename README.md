@@ -282,8 +282,11 @@ python structure-informed-rvas/run.py \
   --reference-dir sir-reference-data/ \
   --get-nbhd \
   --uniprot-id P42263 \
-  --aa-pos 738
+  --aa-pos 738 \
+  --results-dir results_schema
 ```
+
+The residues and variants are printed, and the variants are also written to `P42263_738_nbhd_variants.tsv` (`<uniprot id>_<aa pos>_nbhd_variants.tsv`) in `--results-dir` (the current directory if it is not given). With a mutation-rate null (`--mu-file`/`--mu-col`) there is no control cohort, so only case variants are reported.
 
 You can also map variants to protein coordinates and save the result without running the 3DNT:
 

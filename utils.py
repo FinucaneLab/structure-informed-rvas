@@ -715,14 +715,14 @@ def parse_pymol_positions(pymol_str):
     return positions
 
 
-def get_nbhd_info(df_rvas, uniprot_id, aa_pos, reference_dir, radius, pae_cutoff, mutation_rate_mode):
+def get_nbhd_info(df_rvas, uniprot_id, aa_pos, reference_dir, radius, pae_cutoff, mutation_rate_mode=False):
     """
-    For a given UniProt ID (str) and neighborhood center (int), returns the following: 
+    For a given UniProt ID (str) and neighborhood center (int), returns:
     1. a list of residue positions in the neighborhood (list of integers)
-    2. a dataframe case variant residue positions in the neighborhood
-        - variant genetic coordinates; amino acid position, reference, and alternate; and allele count
-    3. a dataframe control variant residue positions in the neighborhood
-        - variant genetic coordinates; amino acid position, reference, and alternate; and allele count
+    2. a dataframe of the case variants on those residues
+        - variant ID, amino acid position, reference and alternate, and allele count
+    3. the same for control variants, or None in mutation-rate mode (mutation_rate_mode=True),
+       where there is no control cohort
     """
     pdb_pae_file_pos_guide = f'{reference_dir}/pdb_pae_file_pos_guide.tsv'
     pdb_dir = f'{reference_dir}/pdb_files/'
@@ -738,19 +738,17 @@ def get_nbhd_info(df_rvas, uniprot_id, aa_pos, reference_dir, radius, pae_cutoff
     df_rvas_nbhd = df_rvas_u[df_rvas_u.aa_pos.isin(nbhd)]
     # all case variants on neighborhood residues
     df_rvas_case = df_rvas_nbhd[df_rvas_nbhd.ac_case>0]
-    # all control variants on neighborhood residues
-    if not mutation_rate_mode:
-        df_rvas_cntrl = df_rvas_nbhd[df_rvas_nbhd.ac_control>0]
-
     cases = df_rvas_case[['Variant ID', 'aa_pos','ac_case', 'aa_ref', 'aa_alt']].reset_index(drop=True)
+    cntrls = None
     if not mutation_rate_mode:
+        # all control variants on neighborhood residues
+        df_rvas_cntrl = df_rvas_nbhd[df_rvas_nbhd.ac_control>0]
         cntrls = df_rvas_cntrl[['Variant ID', 'aa_pos', 'ac_control', 'aa_ref', 'aa_alt']].reset_index(drop=True)
-    else:
-        cntrls = 'Mutation rate model used: no control variants to report'
 
     # alternative option - function takes in list of aa_pos (aa_list) and calcs nbhd for each of them
     # could also take in no list of pos and just return neighborhoods of whole protein
     return nbhd, cases, cntrls
+
 
 def get_ac_per_residue(df, colname, n_res):
     case_ac_per_residue = np.zeros((n_res, 1))
