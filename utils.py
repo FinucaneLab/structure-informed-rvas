@@ -715,7 +715,7 @@ def parse_pymol_positions(pymol_str):
     return positions
 
 
-def get_nbhd_info(df_rvas, uniprot_id, aa_pos, reference_dir, radius, pae_cutoff):
+def get_nbhd_info(df_rvas, uniprot_id, aa_pos, reference_dir, radius, pae_cutoff, mutation_rate_mode):
     """
     For a given UniProt ID (str) and neighborhood center (int), returns the following: 
     1. a list of residue positions in the neighborhood (list of integers)
@@ -739,25 +739,18 @@ def get_nbhd_info(df_rvas, uniprot_id, aa_pos, reference_dir, radius, pae_cutoff
     # all case variants on neighborhood residues
     df_rvas_case = df_rvas_nbhd[df_rvas_nbhd.ac_case>0]
     # all control variants on neighborhood residues
-    df_rvas_cntrl = df_rvas_nbhd[df_rvas_nbhd.ac_control>0]
+    if not mutation_rate_mode:
+        df_rvas_cntrl = df_rvas_nbhd[df_rvas_nbhd.ac_control>0]
 
     cases = df_rvas_case[['Variant ID', 'aa_pos','ac_case', 'aa_ref', 'aa_alt']].reset_index(drop=True)
-    cntrls = df_rvas_cntrl[['Variant ID', 'aa_pos', 'ac_control', 'aa_ref', 'aa_alt']].reset_index(drop=True)
+    if not mutation_rate_mode:
+        cntrls = df_rvas_cntrl[['Variant ID', 'aa_pos', 'ac_control', 'aa_ref', 'aa_alt']].reset_index(drop=True)
+    else:
+        cntrls = 'Mutation rate model used: no control variants to report'
 
     # alternative option - function takes in list of aa_pos (aa_list) and calcs nbhd for each of them
     # could also take in no list of pos and just return neighborhoods of whole protein
-    # aa_array = np.array(aa_list) - 1  # convert to 0-based indices
-    # # Get a boolean mask for rows in adjacency_matrix
-    # submatrix = adjacency_matrix[aa_array, :]  # shape: (len(aa_list), n_res)
-    # # Convert each row's "1"s to residue numbers
-    # residues = [list(np.where(row == 1)[0] + 1) for row in submatrix]
-    # return pd.DataFrame({
-    #     'uniprot_id': uniprot_id,
-    #     'aa_pos': aa_list,
-    #     'residues': residues
-    
     return nbhd, cases, cntrls
-
 
 def get_ac_per_residue(df, colname, n_res):
     case_ac_per_residue = np.zeros((n_res, 1))

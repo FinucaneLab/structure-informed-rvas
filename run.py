@@ -1570,7 +1570,12 @@ if __name__ == '__main__':
                         nbhd_radius = float(row_match.iloc[0]['radius'])
         else:
             nbhd_radius = args.neighborhood_radius
-        nbhd, cases, cntrls = get_nbhd_info(df_rvas, args.uniprot_id, args.aa_pos, args.reference_dir, nbhd_radius, args.pae_cutoff)
+        nbhd, cases, cntrls = get_nbhd_info(df_rvas, args.uniprot_id, args.aa_pos, args.reference_dir, nbhd_radius, args.pae_cutoff, mutation_rate_mode)
+        if not mutation_rate_mode:
+            df_nbhd = pd.concat([cases, cntrls], ignore_index=True)
+            df_nbhd.to_csv(f'{args.uniprot_id}_{args.aa_pos}_nbhd_variants.tsv', sep='\t', index=False)
+        else:
+            cases.to_csv(f'{args.uniprot_id}_{args.aa_pos}_nbhd_variants.tsv', sep='\t', index=False)
         print('Residues in neighborhood:')
         print(nbhd)
         print('Case Variants in neighborhood:')
