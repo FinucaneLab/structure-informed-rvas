@@ -45,6 +45,8 @@ from mutation_rate_test import (
     simulate_poisson_null,
     sum_per_residue,
 )
+from odds_ratio import (add_annotation_obs_exp_ci, add_odds_ratio_ci,
+                        add_stratified_or_ci_from_strings, validate_ci_level)
 from utils import (
     DEFAULT_MIN_ALLELES,
     DEFAULT_SCREEN_CHI2,
@@ -451,6 +453,7 @@ def test_protein_annotations(
         ac_in_case = np.asarray(labels @ case[cols].astype(int))
         ac_in_ctrl = np.asarray(labels @ ctrl[cols].astype(int))
         total_case, total_ctrl = case.sum(0), ctrl.sum(0)
+        n_case_total, n_control_total = int(total_case[0]), int(total_ctrl[0])
         pvalues = fisher_greater_pvals_by_column(ac_in_case, ac_in_ctrl, total_case, total_ctrl)
         with np.errstate(divide="ignore", invalid="ignore"):
             odds_ratio = ac_in_case[:, 0] * (total_ctrl[0] - ac_in_ctrl[:, 0]) / ((total_case[0] - ac_in_case[:, 0]) * ac_in_ctrl[:, 0])
@@ -474,7 +477,11 @@ def test_protein_annotations(
         pvals_table, potential_significant_table = get_chi2_pvals_case_control(
             ac_in_case, ac_in_ctrl, total_ac_case, total_ac_ctrl, alternative
         )
-        or_table = np.ones_like(pvals_table)
+        # Sample odds ratio for every (a, b) cell (closed form, so no placeholder is needed).
+        a_grid = np.arange(pvals_table.shape[0])[:, None]
+        b_grid = np.arange(pvals_table.shape[1])[None, :]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            or_table = a_grid * (total_ac_ctrl - b_grid) / ((total_ac_case - a_grid) * b_grid)
 
         # Only run the exact test on (a, b) pairs that are both observed somewhere in this
         # protein's data (avoid computing it for every unobserved cell in the lookup table)
@@ -487,15 +494,14 @@ def test_protein_annotations(
         if alternative == "greater":
             a, b = cells[:, 0], cells[:, 1]
             pvals_table[a, b] = fisher_greater_pvals(a, b, total_ac_case, total_ac_ctrl)
-            with np.errstate(divide="ignore", invalid="ignore"):
-                or_table[a, b] = a * (total_ac_ctrl - b) / ((total_ac_case - a) * b)
         else:
             for a, b in cells:
                 table = [[a, total_ac_case - a], [b, total_ac_ctrl - b]]
-                or_table[a, b], pvals_table[a, b] = fisher_exact(table)
+                pvals_table[a, b] = fisher_exact(table)[1]
 
         pvalues = pvals_table[ac_in_case, ac_in_ctrl]
         odds_ratios = or_table[ac_in_case, ac_in_ctrl]
+        n_case_total, n_control_total = total_ac_case, total_ac_ctrl
 
     observed_pvals = pvalues[:, 0]
     null_pvals = pvalues[:, 1:]
@@ -511,6 +517,8 @@ def test_protein_annotations(
             "odds_ratio": odds_ratios[:, 0],
             "ac_in_case": ac_in_case[:, 0],
             "ac_in_ctrl": ac_in_ctrl[:, 0],
+            "n_case_total": n_case_total,   # the margins the p-value used, for the CI
+            "n_control_total": n_control_total,
         }
     )
     null_df = pd.DataFrame(null_pvals, columns=[f"null_pval_{i}" for i in range(n_perm)])
@@ -688,6 +696,11 @@ def test_protein_annotations_cmh(
             "cmh_variance": cmh["variance_sum"],
             "n_informative_strata": int(informative.sum()),
             "frac_ac_informative": stratum_totals[informative].sum() / max(stratum_totals.sum(), 1),
+            # Per-stratum counts for the CI; summarize_annotation_test drops them (STRATA_COLUMNS).
+            "strata_inside_case": [",".join(map(str, r)) for r in cmh["inside_case_by_stratum"]],
+            "strata_inside_total": [",".join(map(str, r)) for r in inside_totals],
+            "strata_case_total": ",".join(map(str, case_totals)),
+            "strata_total": ",".join(map(str, stratum_totals)),
         }
     )
     null_df = pd.DataFrame(pvals[:, 1:], columns=[f"null_pval_{i}" for i in range(n_perm)])
@@ -822,6 +835,9 @@ def read_per_protein_shards(results_dir: str | Path) -> Iterator[pd.DataFrame]:
         yield read_shard(shard)
 
 
+STRATA_COLUMNS = ("strata_inside_case", "strata_inside_total", "strata_case_total", "strata_total")
+
+
 def summarize_annotation_test(
     per_protein_results: Iterable[pd.DataFrame],
     n_perm: int,
@@ -830,6 +846,8 @@ def summarize_annotation_test(
     cleanup_per_protein: bool = False,
     format: str = "tsv.gz",
     result_fn: str = "results",
+    or_ci_level: float | None = None,
+    fdr_cutoff: float = 0.05,
 ) -> pd.DataFrame:
     """Pool per-protein permutation nulls into an empirical global FDR/FWER + a BH-FDR baseline.
 
@@ -839,6 +857,11 @@ def summarize_annotation_test(
 
     format: "tsv.gz" (default) or "parquet" for the pooled results file. Per-protein shards
     are always parquet.
+
+    or_ci_level: if set, add effect-size CIs for rows with global_fdr < fdr_cutoff (see
+    odds_ratio): or_cond_mle with or_ci_low/or_ci_high (stratified for CMH), or
+    obs_exp_{test}_ci_low/high in mutation-rate mode. Shards written before the totals
+    were recorded get none.
 
     cleanup_per_protein: once results.* is written, delete the per-protein
     `{uniprot_id}_annotation_pvals.parquet` shards (results.* already carries every row
@@ -881,6 +904,19 @@ def summarize_annotation_test(
         for col in ("global_fdr", "global_fwer", "local_fdr", "local_fwer", "bh_fdr"):
             df_pvals[col] = df_pvals[[f"{col}_poisson", f"{col}_binomial"]].max(axis=1)
         df_pvals = df_pvals.sort_values("global_fdr", ignore_index=True)
+
+    if or_ci_level:
+        if "strata_inside_case" in df_pvals.columns:
+            df_pvals = add_stratified_or_ci_from_strings(df_pvals, fdr_cutoff, or_ci_level)
+        elif "n_case_total" in df_pvals.columns:
+            df_pvals = add_odds_ratio_ci(
+                df_pvals, fdr_cutoff, or_ci_level, fdr_col="global_fdr",
+                case_col="ac_in_case", control_col="ac_in_ctrl", estimate_col="or_cond_mle")
+        elif "expected_poisson" in df_pvals.columns:
+            df_pvals = add_annotation_obs_exp_ci(df_pvals, fdr_cutoff, or_ci_level)
+        else:
+            logger.warning("No odds ratio CIs: shards predate the recorded allele totals")
+    df_pvals = df_pvals.drop(columns=[c for c in STRATA_COLUMNS if c in df_pvals.columns])
 
     if reference_dir is not None:
         guide = pd.read_csv(
@@ -1155,6 +1191,8 @@ def run_annotation_test(
     min_denovo: int = 5,
     direction: str = "enrichment",
     exclusive: bool = False,
+    or_ci_level: float | None = None,
+    fdr_cutoff: float = 0.05,
 ) -> pd.DataFrame:
     """Run the annotation test for every protein present in both rvas_df and ann_df.
 
@@ -1340,6 +1378,8 @@ def run_annotation_test(
         cleanup_per_protein=cleanup_per_protein,
         format=format,
         result_fn=result_fn,
+        or_ci_level=or_ci_level,
+        fdr_cutoff=fdr_cutoff,
     )
     # One row per (protein, annotation) tested -- in mutation-rate mode the two
     # tests are already merged onto that row. Annotations covering the exact same
@@ -1507,6 +1547,19 @@ def _parse_args() -> argparse.Namespace:
         help="greater = one-sided case enrichment inside the annotation",
     )
     add_result_fn_argument(parser)
+    parser.add_argument(
+        "--or-ci-level",
+        type=float,
+        default=0.95,
+        help="Confidence level for effect-size CIs on annotations with global_fdr < "
+        "--fdr-cutoff (odds ratio; obs/exp in mutation-rate mode). 0 turns them off.",
+    )
+    parser.add_argument(
+        "--fdr-cutoff",
+        type=float,
+        default=0.05,
+        help="global_fdr threshold for effect-size CIs",
+    )
     args = parser.parse_args()
     # At least 1, matching run.py. The comparison in
     # filter_proteins_by_allele_count is inclusive, so 0 is vacuously true and
@@ -1519,6 +1572,7 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = _parse_args()
+    validate_ci_level(args.or_ci_level)
     ann_id_columns = tuple(args.ann_id_columns.split(","))
     ann_df = read_table(
         args.ann_path, ["uniprot_id", *(ann_id_columns if args.ann_format == "long" else ())]
@@ -1546,6 +1600,8 @@ def main() -> None:
         stratum_col=args.stratum_col,
         alternative=args.alternative,
         result_fn=args.annotation_result_fn,
+        or_ci_level=args.or_ci_level or None,
+        fdr_cutoff=args.fdr_cutoff,
     )
 
 

@@ -11,6 +11,7 @@ from read_data import map_to_protein, filter_by_total_ac
 from logger_config import get_logger
 from value_tracking import log_counts, setup_value_tracking
 from scan_test import DEFAULT_MIN_RETAINED
+from odds_ratio import validate_ci_level
 from utils import (DEFAULT_CONDITIONING_RADIUS, DEFAULT_MIN_ALLELES,
                    best_radius_for_hit, get_nbhd_info)
 from annotation_test_permutation import (
@@ -740,6 +741,14 @@ if __name__ == '__main__':
         help='fdr cutoff for summarizing results'
     )
     parser.add_argument(
+        '--or-ci-level',
+        type=float,
+        default=0.95,
+        help='confidence level for effect-size CIs (odds ratio; obs/exp in the mutation-rate '
+             'tests) on results with fdr < --fdr-cutoff; other rows are NaN. 0 turns them off. '
+             'Conditional on selection; not adjusted for the scan (see README).'
+    )
+    parser.add_argument(
         '--remove-nbhd',
         type=str,
         default=None,
@@ -940,6 +949,9 @@ if __name__ == '__main__':
             
     if not (0 < args.fdr_cutoff < 1):
         raise ValueError(f"FDR cutoff must be between 0 and 1, got {args.fdr_cutoff}")
+
+    validate_ci_level(args.or_ci_level)
+    args.or_ci_level = args.or_ci_level or None   # 0 means off
 
     # --gene-pvals is wired into the case/control scans only. Silently writing no
     # file would surface much later as "--cct matched no files", so the unsupported
@@ -1300,7 +1312,7 @@ if __name__ == '__main__':
             args.rate_calibration_genes, args.min_denovo, args.n_trios, args.seed,
             args.mu_residue_file, args.mu_col is not None, args.min_mu_coverage,
             args.max_residues, args.simulate_null_from_mu, args.test_direction,
-            conditioning,
+            conditioning, or_ci_level=args.or_ci_level,
         )
         did_nothing = False
 
@@ -1309,7 +1321,7 @@ if __name__ == '__main__':
         from empirical_fdr import compute_fdr
         df_results = compute_fdr(args.results_dir, args.fdr_cutoff, df_filter,
                                  args.reference_dir, args.pval_file,
-                                 gene_file=gene_file)
+                                 gene_file=gene_file, or_ci_level=args.or_ci_level)
         df_results.to_csv(f'{args.results_dir}/{args.fdr_file}', sep='\t', index=False)
         did_nothing = False
 
@@ -1370,6 +1382,7 @@ if __name__ == '__main__':
             args.simulate_null_from_mu,
             args.test_direction,
             conditioning,
+            or_ci_level=args.or_ci_level,
         )
         did_nothing = False
 
@@ -1398,6 +1411,7 @@ if __name__ == '__main__':
             args.min_alleles,
             exclusive=args.exclusive_variants,
             gene_file=gene_file,
+            or_ci_level=args.or_ci_level,
         )
         did_nothing = False
 
@@ -1424,6 +1438,7 @@ if __name__ == '__main__':
             args.min_alleles,
             exclusive=args.exclusive_variants,
             gene_file=gene_file,
+            or_ci_level=args.or_ci_level,
         )
         did_nothing = False
     
@@ -1524,6 +1539,8 @@ if __name__ == '__main__':
             result_fn=args.annotation_result_fn,
             min_alleles=args.min_alleles,
             exclusive=args.exclusive_variants,
+            or_ci_level=args.or_ci_level,
+            fdr_cutoff=args.fdr_cutoff,
             **mu_kwargs,
         )
         did_nothing = False

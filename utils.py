@@ -344,7 +344,7 @@ def write_dataset(fid, name, data, clevel=5):
     )
 
 
-def read_p_values(fid, uniprot_id, mu_mode=False):
+def read_p_values(fid, uniprot_id, mu_mode=False, with_totals=False):
     """
     Reads the p values for one uniprot_id from an HDF5 results file,
     with the exception of the null values.
@@ -352,6 +352,10 @@ def read_p_values(fid, uniprot_id, mu_mode=False):
     When mu_mode is True the second column of the _nbhd dataset holds the expected
     de novo count under that test's null rather than a control allele count, and the
     reported effect size is a regularized observed/expected ratio.
+
+    with_totals adds the gene's allele totals n_case_total (and n_control_total, case/control
+    only), summed from `_original`: the margins the p-value used, unlike the sums of `_nbhd`,
+    which count an allele once per neighborhood containing it. NaN if `_original` is absent.
     """
     pvalue_data = fid[uniprot_id][:]
     case_control = fid[f'{uniprot_id}_nbhd'][:]
@@ -365,6 +369,12 @@ def read_p_values(fid, uniprot_id, mu_mode=False):
     base = {'uniprot_id': uniprot_id,
             'aa_pos': np.arange(1, pvalue_data.shape[0]+1),
             'p_value': pvalue_data[:, 0]}
+
+    if with_totals:
+        original = fid[f'{uniprot_id}_original'][:] if f'{uniprot_id}_original' in fid else None
+        base['n_case_total'] = np.nan if original is None else float(original[:, 0].sum())
+        if not mu_mode:
+            base['n_control_total'] = np.nan if original is None else float(original[:, 1].sum())
 
     if mu_mode:
         base.update({'obs_exp': (nbhd_case + 1) / (second + 1),

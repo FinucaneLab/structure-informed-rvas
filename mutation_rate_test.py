@@ -40,6 +40,7 @@ from utils import (get_adjacency_matrix, restrict_to_structure, write_dataset,
                    check_keep_mask, build_conditioning_mask)
 from logger_config import get_logger
 from empirical_fdr import compute_fdr
+from odds_ratio import obs_exp_columns
 from value_tracking import (GeneSkipped, log_counts, record_neutralized, record_skip,
                             skip_reason, stats_fields)
 from scan_test import (MULTI_RADII_SMALL, MULTI_RADII_BIG, P_FLOOR,
@@ -654,8 +655,10 @@ def _merge_test_results(df_a, df_b, fdr_cutoff=0.05, fwer_cutoff=0.05):
     b = df_b.rename(columns={'p_value': 'p_binomial', 'fdr': 'fdr_binomial',
                              'fwer': 'fwer_binomial', 'nbhd_expected': 'exp_binomial',
                              'obs_exp': 'obs_exp_binomial', 'radius': 'radius_binomial'})
+    # the obs/exp CI columns (--or-ci-level) are already named per test
     keep_b = ['uniprot_id', 'aa_pos', 'p_binomial', 'fdr_binomial', 'fwer_binomial',
-              'exp_binomial', 'obs_exp_binomial', 'radius_binomial']
+              'exp_binomial', 'obs_exp_binomial', 'radius_binomial'
+              ] + [c for c in obs_exp_columns('binomial') if c in b.columns]
     merged = a.merge(b[keep_b], on=['uniprot_id', 'aa_pos'], how='inner')
 
     # A neighborhood passes only if it passes both tests, so the combined
@@ -672,13 +675,13 @@ def _merge_test_results(df_a, df_b, fdr_cutoff=0.05, fwer_cutoff=0.05):
 
 
 def _compute_both_fdrs(results_dir, fdr_cutoff, df_fdr_filter, reference_dir, pval_file,
-                       fwer_cutoff=0.05):
+                       fwer_cutoff=0.05, or_ci_level=None):
     logger.info('Computing FDR and FWER for Test A (Poisson, absolute)')
     df_a = compute_fdr(results_dir, fdr_cutoff, df_fdr_filter, reference_dir, pval_file,
-                       group=POISSON_GROUP, mu_mode=True)
+                       group=POISSON_GROUP, mu_mode=True, or_ci_level=or_ci_level)
     logger.info('Computing FDR and FWER for Test B (binomial, vs rest of gene)')
     df_b = compute_fdr(results_dir, fdr_cutoff, df_fdr_filter, reference_dir, pval_file,
-                       group=BINOMIAL_GROUP, mu_mode=True)
+                       group=BINOMIAL_GROUP, mu_mode=True, or_ci_level=or_ci_level)
     return _merge_test_results(df_a, df_b, fdr_cutoff, fwer_cutoff)
 
 
@@ -733,8 +736,12 @@ def mutation_rate_scan_test(
     requested=None,
     seed_salt=None,
     stats=None,
+    or_ci_level=None,
 ):
     """3D neighborhood test against a mutation-rate null. See module docstring.
+
+    `or_ci_level`: if set, the results gain exact CIs on unregularized obs/exp for
+    neighborhoods below each test's fdr_cutoff. See odds_ratio.
 
     `stats`: optional dict filled with why genes were skipped and how many centres
     conditioning neutralized (see value_tracking)."""
@@ -742,7 +749,8 @@ def mutation_rate_scan_test(
 
     if fdr_only:
         df_results = _compute_both_fdrs(results_dir, fdr_cutoff, df_fdr_filter,
-                                        reference_dir, pval_file)
+                                        reference_dir, pval_file,
+                                        or_ci_level=or_ci_level)
         summarize_mu_results(df_results, fdr_cutoff)
         df_results.to_csv(f'{results_dir}/{fdr_file}', sep='\t', index=False)
         # No scan ran, so no gene was freshly written. Empty rather than None, so a
@@ -825,7 +833,7 @@ def mutation_rate_scan_test(
     else:
         fdr_filter = df_fdr_filter[df_fdr_filter.uniprot_id.isin(gene_totals)]
     df_results = _compute_both_fdrs(results_dir, fdr_cutoff, fdr_filter,
-                                    reference_dir, pval_file)
+                                    reference_dir, pval_file, or_ci_level=or_ci_level)
 
     df_totals = pd.DataFrame(
         [(uid, n_g, m_g, cov) for uid, (n_g, m_g, cov) in gene_totals.items()],

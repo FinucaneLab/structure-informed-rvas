@@ -93,6 +93,21 @@ This creates two files in `results_schema/`:
 
 The top hit is GRIA3 (P42263, neighborhood centered at aa 738) with p=0.000028 and FDR=0.19. No neighborhoods are significant at FDR < 0.05 without additional filtering.
 
+#### Effect sizes with confidence intervals: --or-ci-level
+
+Highlighted results (`fdr < --fdr-cutoff`, or `global_fdr` for the annotation test) also carry a confidence interval on their effect size, so signals can be compared across cohorts of different size and power. `--or-ci-level` sets the confidence level (default 0.95; 0 turns it off). Other rows are NaN, never a placeholder. All intervals are exact (no normal approximation), so they stay defined with the small and zero counts typical of rare variants.
+
+| Test | Columns | Interval |
+|---|---|---|
+| Case/control scan (FDR file) | `odds_ratio`, `or_ci_low`, `or_ci_high` | Exact conditional CI on the conditional odds ratio of the neighborhood-vs-rest table, using the gene's total allele counts. `ratio` is unchanged; it is a regularized ranking statistic, not an odds ratio. |
+| Case/control annotation test | `or_cond_mle`, `or_ci_low`, `or_ci_high` (plus `n_case_total`, `n_ctrl_total`) | Conditional MLE with its exact conditional CI. `odds_ratio` keeps its meaning: the sample odds ratio `ad/bc`, reported for every row. It and `or_cond_mle` agree for large counts and differ by a few percent for small ones. |
+| CMH scan (FDR file) | `odds_ratio`, `or_ci_low`, `or_ci_high` | One common odds ratio across the `--stratum-col` strata: its conditional MLE with an exact conditional CI (the stratified analogue of the case/control scan; `ratio` is still the pooled, unstratified ranking statistic). The per-stratum counts are stored in the p-value file, so a CMH p-value file from an earlier version needs a re-scan to get intervals. |
+| CMH annotation test | `or_cond_mle`, `or_ci_low`, `or_ci_high` | Same stratified conditional MLE and exact CI. `odds_ratio` stays the Mantel-Haenszel odds ratio on every row. |
+| Mutation-rate scan (FDR file) | `obs_exp_raw_{poisson,binomial}`, `obs_exp_{poisson,binomial}_ci_low/high` | Exact Poisson (Garwood) / binomial (Clopper-Pearson) CI on unregularized observed/expected. Selected per test (`fdr_poisson`/`fdr_binomial` < cutoff). |
+| Mutation-rate annotation test | `obs_exp_{poisson,binomial}_ci_low/high` | Same intervals, on `obs_exp_{test}`. |
+
+Caveats. The intervals are conditional on the neighborhood (and radius) or annotation having been selected as extreme among many overlapping candidates and are not adjusted for that scan: point estimates are biased upward, intervals are anti-conservative, and a CI excluding 1 need not agree with the FDR. In the mutation-rate tests the expected count is treated as known, so the calibration factor `lambda_hat` is not propagated and the intervals understate the uncertainty. The CMH intervals use the exact stratified conditional model rather than a Mantel-Haenszel/Robins-Breslow-Greenland interval, which is undefined whenever a hit has no control alleles inside it. Not yet available for the conditional scan or components.
+
 ### Using a variant-level filter: --df-filter
 
 The sensitivity of the 3DNT can be improved by restricting the FDR computation to positions predicted to be functionally important, for example using AlphaMissense pathogenicity scores. The `--df-filter` flag accepts a TSV with `uniprot_id` and `aa_pos` columns specifying which positions to include in the FDR computation. Positions not in the filter are excluded from the FDR calculation and the FDR file.
