@@ -1550,9 +1550,12 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--or-ci-level",
         type=float,
-        default=0.95,
-        help="Confidence level for effect-size CIs on annotations with global_fdr < "
-        "--fdr-cutoff (odds ratio; obs/exp in mutation-rate mode). 0 turns them off.",
+        nargs="?",
+        const=0.95,
+        default=0,
+        metavar="LEVEL",
+        help="Add effect-size CIs on annotations with global_fdr < --fdr-cutoff (odds "
+        "ratio; obs/exp in mutation-rate mode). Off by default; the bare flag uses 0.95.",
     )
     parser.add_argument(
         "--fdr-cutoff",

@@ -743,9 +743,13 @@ if __name__ == '__main__':
     parser.add_argument(
         '--or-ci-level',
         type=float,
-        default=0.95,
-        help='confidence level for effect-size CIs (odds ratio; obs/exp in the mutation-rate '
-             'tests) on results with fdr < --fdr-cutoff; other rows are NaN. 0 turns them off. '
+        nargs='?',
+        const=0.95,
+        default=0,
+        metavar='LEVEL',
+        help='add effect-size CIs (odds ratio; obs/exp in the mutation-rate tests) on results '
+             'with fdr < --fdr-cutoff; other rows are NaN. Off by default; the bare flag uses '
+             '0.95. To add them to an existing scan, rerun with --fdr-only --or-ci-level. '
              'Conditional on selection; not adjusted for the scan (see README).'
     )
     parser.add_argument(
@@ -973,6 +977,25 @@ if __name__ == '__main__':
                 f'--gene-pvals is not supported with {unsupported}. Gene-level '
                 'p-values are written by the case/control scans (Fisher and CMH) '
                 'and by --fdr-only over their p-value files.')
+
+    # --or-ci-level is opt-in, so a mode that cannot produce intervals is refused rather
+    # than leaving a results file with none in it, the way --gene-pvals is above.
+    if args.or_ci_level:
+        unsupported = None
+        if args.components:
+            unsupported = '--components, which only rebuilds a component table'
+        elif args.conditional:
+            unsupported = 'the conditional scan (--conditional)'
+        elif args.no_fdr and (args.run_3dnt or args.fdr_only):
+            unsupported = '--no-fdr, which runs no FDR step to compute them in'
+        elif not (args.run_3dnt or args.fdr_only or args.annotation_file is not None):
+            unsupported = ('this mode (e.g. --combine-pval-files, --cct, --get-nbhd), '
+                           'which writes no FDR table')
+        if unsupported is not None:
+            raise ValueError(
+                f'--or-ci-level is not supported with {unsupported}. Intervals are added '
+                'by the scans (--run-3dnt), by --fdr-only over an existing p-value file, '
+                'and by the annotation test (--annotation-file).')
 
     # A clamp of 0 would drive every input to 0 and surface as "CCT input must lie in
     # (0, 1]", blaming the gene-level file for a bad flag; above 1 it silently does

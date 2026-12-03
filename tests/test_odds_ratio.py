@@ -62,10 +62,13 @@ def test_only_selected_rows_filled():
     assert out.loc[1, ['odds_ratio', 'or_ci_low', 'or_ci_high']].isna().all()
 
 
-def test_missing_totals_leave_nan():
-    df = pd.DataFrame({'fdr': [0.01], 'nbhd_case': [12], 'nbhd_control': [3],
-                       'n_case_total': [np.nan], 'n_control_total': [np.nan]})
-    assert add_odds_ratio_ci(df, 0.05)['odds_ratio'].isna().all()
+def test_missing_totals_leave_nan(caplog):
+    df = pd.DataFrame({'uniprot_id': ['P1', 'P2'], 'fdr': [0.01, 0.01], 'nbhd_case': [12, 12],
+                       'nbhd_control': [3, 3], 'n_case_total': [np.nan, 100.0],
+                       'n_control_total': [np.nan, 200.0]})
+    out = add_odds_ratio_ci(df, 0.05)
+    assert np.isnan(out.loc[0, 'odds_ratio']) and np.isfinite(out.loc[1, 'odds_ratio'])
+    assert 'No allele totals recorded for 1 proteins' in caplog.text
 
 
 @pytest.mark.parametrize('bad', [-0.1, 1.0, 1.5])
@@ -332,6 +335,17 @@ def test_stratified_ignores_uninformative_strata_and_handles_none():
     assert np.isnan(stratified_exact_or_ci([0], [0], [5], [10])).all()
 
 
+def test_stratified_skips_a_stratum_with_no_alleles():
+    # e.g. a stratum zeroed out by --exclusive-variants: it must not NaN the whole CI
+    base = stratified_exact_or_ci([7], [10], [100], [300])
+    assert np.isfinite(base).all()
+    assert stratified_exact_or_ci([7, 0], [10, 0], [100, 0], [300, 0]) == pytest.approx(base, rel=1e-6)
+    assert stratified_exact_or_ci([0, 7], [0, 10], [0, 100], [0, 300]) == pytest.approx(base, rel=1e-6)
+    # an empty stratum that still claims inside or case alleles is inconsistent: NaN
+    assert np.isnan(stratified_exact_or_ci([7, 0], [10, 1], [100, 0], [300, 0])).all()
+    assert np.isnan(stratified_exact_or_ci([7, 0], [10, 0], [100, 1], [300, 0])).all()
+
+
 def _line_adjacency(n=8):
     return (np.abs(np.subtract.outer(np.arange(n), np.arange(n))) <= 1).astype(int)
 
@@ -418,3 +432,32 @@ def test_cmh_annotation_summary(tmp_path):
         stratified_exact_or_ci(a, m, A, n, 0.9), rel=1e-6)
     off = summarize_annotation_test([res], 30, tmp_path)
     assert 'or_cond_mle' not in off.columns and not any(c.startswith('strata_') for c in off.columns)
+
+
+def test_cmh_annotation_summary_with_shards_predating_strata(tmp_path, caplog):
+    # A resumed run mixes old shards (no strata_* columns) with new ones: the old
+    # proteins' CIs are NaN with a warning, instead of crashing after all the permutations.
+    df = _cmh_rvas()
+    labels = np.zeros((2, 8), dtype=bool)
+    labels[0, :3] = True
+    labels[1, 5:] = True
+    new = run_protein_annotations_cmh('P1', df, labels, {0: ('a',), 1: ('b',)}, 30, 'stratum')
+    old = new.assign(uniprot_id='P2').drop(columns=[c for c in new.columns if c.startswith('strata_')])
+    out = summarize_annotation_test([new, old], 30, tmp_path, or_ci_level=0.9, fdr_cutoff=1.01)
+    ci = ['or_cond_mle', 'or_ci_low', 'or_ci_high']
+    assert out.loc[out.uniprot_id == 'P1', ci].notna().all().all()
+    assert out.loc[out.uniprot_id == 'P2', ci].isna().all().all()
+    assert not any(c.startswith('strata_') for c in out.columns)
+    assert 'predate' in caplog.text
+
+
+def test_stratified_root_outside_search_range_is_0_or_inf(monkeypatch):
+    # With the search narrowed to psi in [e**-1, e], an odds ratio of ~4.9 (CI 1.09 to 30)
+    # has its estimate and upper limit beyond the range: inf, not a brentq crash.
+    import odds_ratio
+    monkeypatch.setattr(odds_ratio, '_LOG_PSI_LIMIT', 1.0)
+    est, lo, hi = stratified_exact_or_ci([7], [10], [100], [300])
+    assert est == np.inf and hi == np.inf and lo == pytest.approx(1.0918, rel=1e-3)
+    # the protective mirror image: estimate and lower limit fall below the range
+    est, lo, hi = stratified_exact_or_ci([3], [10], [200], [300])
+    assert est == 0.0 and lo == 0.0 and hi == pytest.approx(1 / 1.0918, rel=1e-3)

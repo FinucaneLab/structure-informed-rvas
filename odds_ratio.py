@@ -86,17 +86,27 @@ def add_odds_ratio_ci(df, fdr_cutoff, level=0.95, *, fdr_col='fdr', case_col='nb
     cutoff. The inside counts come from case_col/control_col and the margins from the
     per-gene n_case_total/n_control_total, which are what the p-value used. The annotation
     test passes estimate_col='or_cond_mle' because its `odds_ratio` is the sample odds
-    ratio, reported for every row.
+    ratio, reported for every row. A row whose totals are NaN (a p-value file without the
+    `_original` dataset, or annotation shards from before the totals were recorded) stays
+    NaN, with a warning.
     """
     a, b = df[case_col].to_numpy(), df[control_col].to_numpy()
     n_case, n_ctrl = df['n_case_total'].to_numpy(), df['n_control_total'].to_numpy()
+    uid = df['uniprot_id'].to_numpy() if 'uniprot_id' in df.columns else None
+    missing = set()
 
     def row(i):
-        if np.isfinite([n_case[i], n_ctrl[i]]).all():   # NaN: no totals recorded for this gene
-            return exact_or_ci(int(a[i]), int(b[i]), int(n_case[i]), int(n_ctrl[i]), level)
+        if not np.isfinite([n_case[i], n_ctrl[i]]).all():   # no totals recorded for this gene
+            missing.add(uid[i] if uid is not None else i)
+            return None
+        return exact_or_ci(int(a[i]), int(b[i]), int(n_case[i]), int(n_ctrl[i]), level)
 
-    return _fill_rows(df, fdr_col, fdr_cutoff, [estimate_col, 'or_ci_low', 'or_ci_high'], row,
-                      f'Odds ratio ({level:.0%})')
+    df = _fill_rows(df, fdr_col, fdr_cutoff, [estimate_col, 'or_ci_low', 'or_ci_high'], row,
+                    f'Odds ratio ({level:.0%})')
+    if missing:
+        logger.warning(f'No allele totals recorded for {len(missing)} proteins (their results '
+                       'predate odds ratio CIs); their CIs are NaN. Re-run them to get them.')
+    return df
 
 
 def poisson_obs_exp_ci(x, expected, level=0.95):
@@ -190,7 +200,9 @@ def stratified_exact_or_ci(inside_case, inside_total, case_total, stratum_total,
     strata, s_obs = [], 0   # per informative stratum: (offsets 0..hi-lo, log weights)
     for ak, mk, Ak, nk in zip(*(np.asarray(v, dtype=np.int64).tolist()
                                 for v in (inside_case, inside_total, case_total, stratum_total))):
-        if nk <= 0 or mk < 0 or Ak < 0 or mk > nk or Ak > nk or not (0 <= ak <= min(mk, Ak)):
+        # an empty stratum (nk == 0) passes and is skipped below as uninformative, e.g. a
+        # stratum zeroed out by --exclusive-variants; inconsistent counts still give NaN
+        if nk < 0 or mk < 0 or Ak < 0 or mk > nk or Ak > nk or not (0 <= ak <= min(mk, Ak)):
             return np.nan, np.nan, np.nan
         lo, hi = max(0, mk + Ak - nk), min(mk, Ak)
         if lo == hi:
@@ -218,6 +230,16 @@ def stratified_exact_or_ci(inside_case, inside_total, case_total, stratum_total,
         return out
 
     def solve(f):
+        # f is monotone in log psi (rising for the estimate and lower limit, falling for
+        # the upper). A root beyond the search range means the answer is effectively 0 or
+        # inf (extreme counts): report that rather than crash the run, which would happen
+        # only after all of its permutations.
+        lo_val, hi_val = f(-_LOG_PSI_LIMIT), f(_LOG_PSI_LIMIT)
+        if not (np.isfinite(lo_val) and np.isfinite(hi_val)) or lo_val == hi_val:
+            return np.nan
+        if lo_val * hi_val > 0:
+            root_below = (lo_val > 0) == (hi_val > lo_val)
+            return 0.0 if root_below else np.inf
         return float(np.exp(brentq(f, -_LOG_PSI_LIMIT, _LOG_PSI_LIMIT, xtol=1e-10)))
 
     alpha = 1 - level
@@ -237,18 +259,26 @@ def add_stratified_or_ci_from_strings(df, fdr_cutoff, level=0.95, *, fdr_col='gl
     CMH annotation test: fill estimate_col, or_ci_low and or_ci_high for rows below the
     cutoff. Each row carries its per-stratum counts as comma-joined strings:
     strata_inside_case and strata_inside_total (this annotation), strata_case_total and
-    strata_total (the protein's margins).
+    strata_total (the protein's margins). A row without them (NaN, from a resumed run whose
+    older shards predate the strata columns) stays NaN, with a warning.
     """
-    def ints(row, col):
-        return [int(v) for v in row[col].split(',')]
+    cols = ('strata_inside_case', 'strata_inside_total', 'strata_case_total', 'strata_total')
+    missing = set()
 
     def row(i):
         r = df.iloc[i]
-        return stratified_exact_or_ci(ints(r, 'strata_inside_case'), ints(r, 'strata_inside_total'),
-                                      ints(r, 'strata_case_total'), ints(r, 'strata_total'), level)
+        if not all(isinstance(r[c], str) for c in cols):
+            missing.add(r['uniprot_id'] if 'uniprot_id' in df.columns else i)
+            return None
+        return stratified_exact_or_ci(*([int(v) for v in r[c].split(',')] for c in cols), level)
 
-    return _fill_rows(df, fdr_col, fdr_cutoff, [estimate_col, 'or_ci_low', 'or_ci_high'], row,
-                      f'Stratified odds ratio ({level:.0%})')
+    df = _fill_rows(df, fdr_col, fdr_cutoff, [estimate_col, 'or_ci_low', 'or_ci_high'], row,
+                    f'Stratified odds ratio ({level:.0%})')
+    if missing:
+        logger.warning(f'No per-stratum counts for {len(missing)} proteins (their shards predate '
+                       'odds ratio CIs); their CIs are NaN. Re-run them in a fresh results dir '
+                       'to get them.')
+    return df
 
 
 def add_cmh_or_ci(df, results_dir, pval_file, fdr_cutoff, level=0.95):
