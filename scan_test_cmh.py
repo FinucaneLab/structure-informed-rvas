@@ -70,6 +70,7 @@ def _build_cmh_inputs(df, adjacency_matrix, n_sims, stratum_col, seed):
     s_case_inside = np.zeros((n_res, n_sims + 1), dtype=np.int32)
 
     inside_totals_by_stratum = np.zeros((n_res, k), dtype=np.int32)
+    inside_case_by_stratum = np.zeros((n_res, k), dtype=np.int32)
     case_totals = np.zeros(k, dtype=np.int64)
     stratum_totals = np.zeros(k, dtype=np.int64)
 
@@ -97,6 +98,7 @@ def _build_cmh_inputs(df, adjacency_matrix, n_sims, stratum_col, seed):
         inside_case_obs = np.asarray(adj @ case).reshape(-1).astype(np.int64)
 
         inside_totals_by_stratum[:, j] = inside_total.astype(np.int32)
+        inside_case_by_stratum[:, j] = inside_case_obs.astype(np.int32)
         total_inside_all += inside_total
         s_case_inside[:, 0] += inside_case_obs.astype(np.int32)
 
@@ -128,6 +130,7 @@ def _build_cmh_inputs(df, adjacency_matrix, n_sims, stratum_col, seed):
         "expected_sum": expected_sum,
         "variance_sum": variance_sum,
         "inside_totals_by_stratum": inside_totals_by_stratum,
+        "inside_case_by_stratum": inside_case_by_stratum,
         "case_totals": case_totals,
         "stratum_totals": stratum_totals,
         "observed_nbhd_case": observed_nbhd_case,
@@ -184,12 +187,18 @@ def compute_all_cmh_pvals(
         pval_matrix, cmh_stat_matrix, _, variance_obs = cmh_pvals_by_column(
             adjacency_matrix, case, ctrl)
         adj = csr_matrix(adjacency_matrix.astype(np.int8, copy=False))
+        total_obs = (case + ctrl)[:, :, 0]
         cmh = {
             "observed_nbhd_case": np.asarray(adj @ case_all[:, 0]).ravel(),
             "observed_nbhd_control": np.asarray(adj @ ctrl_all[:, 0]).ravel(),
             "original_case": case_all[:, 0],
             "original_control": ctrl_all[:, 0],
             "variance_sum": variance_obs,
+            # observed column only, per stratum
+            "inside_case_by_stratum": np.asarray(adj @ case[:, :, 0].T),
+            "inside_totals_by_stratum": np.asarray(adj @ total_obs.T),
+            "case_totals": case[:, :, 0].sum(axis=1),
+            "stratum_totals": total_obs.sum(axis=1),
         }
     else:
         cmh = _build_cmh_inputs(
@@ -224,7 +233,15 @@ def compute_all_cmh_pvals(
         "cmh_chisq",
         "cmh_variance",
     ] + pval_columns
-    return df_pvals[columns], adjacency_matrix
+    out = df_pvals[columns]
+    # Written by write_cmh_pvals, so a CI can be computed after the FDR step.
+    out.attrs["strata_counts"] = {
+        "cmh_inside_case": np.asarray(cmh["inside_case_by_stratum"], dtype=np.int64),
+        "cmh_inside_total": np.asarray(cmh["inside_totals_by_stratum"], dtype=np.int64),
+        "cmh_case_totals": np.asarray(cmh["case_totals"], dtype=np.int64),
+        "cmh_stratum_totals": np.asarray(cmh["stratum_totals"], dtype=np.int64),
+    }
+    return out, adjacency_matrix
 
 
 def write_cmh_pvals(results_dir, uniprot_id, df_pvals, pval_file):
@@ -246,6 +263,8 @@ def write_cmh_pvals(results_dir, uniprot_id, df_pvals, pval_file):
         )
         write_dataset(fid, f"{uniprot_id}_cmh_chisq", df_pvals[["cmh_chisq"]])
         write_dataset(fid, f"{uniprot_id}_cmh_variance", df_pvals[["cmh_variance"]])
+        for name, values in df_pvals.attrs.get("strata_counts", {}).items():
+            write_dataset(fid, f"{uniprot_id}_{name}", values)
 
 
 def _filter_proteins(df_rvas, df_fdr_filter=None, min_alleles=DEFAULT_MIN_ALLELES):
@@ -308,7 +327,10 @@ def scan_test_cmh(
     stats=None,
     exclusive=False,
     gene_file=None,
+    or_ci_level=None,
 ):
+    # `or_ci_level`: if set, the FDR file gains odds_ratio, or_ci_low and or_ci_high
+    # (stratified) for neighborhoods below fdr_cutoff. See odds_ratio.
     # `stats`: optional dict filled with why genes were skipped (see value_tracking).
     # `gene_file`: optional name for the gene-level p-value table (the within-gene
     # FWER), written alongside fdr_file. See gene_pvalues.
@@ -321,6 +343,7 @@ def scan_test_cmh(
             reference_dir,
             pval_file,
             gene_file=gene_file,
+            or_ci_level=or_ci_level,
         )
         df_results.to_csv(
             os.path.join(results_dir, fdr_file),
@@ -476,6 +499,7 @@ def scan_test_cmh(
             reference_dir,
             pval_file,
             gene_file=gene_file,
+            or_ci_level=or_ci_level,
         )
         df_results.to_csv(
             os.path.join(results_dir, fdr_file),

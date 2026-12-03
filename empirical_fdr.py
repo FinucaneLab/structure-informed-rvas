@@ -10,10 +10,16 @@ import numpy as np
 import pandas as pd
 import h5py
 from utils import read_p_values
+from odds_ratio import add_cmh_or_ci, add_obs_exp_ci, add_odds_ratio_ci, obs_exp_columns, OR_COLUMNS
 from gene_pvalues import gene_level_pvalues
 from logger_config import get_logger
 
 logger = get_logger(__name__)
+
+
+def _is_cmh_file(results_dir, pval_file):
+    with h5py.File(os.path.join(results_dir, pval_file), 'r') as fid:
+        return any(k.endswith('_cmh_chisq') for k in fid.keys())
 
 
 def _prepare_fdr_filters(df_fdr_filter):
@@ -33,7 +39,7 @@ def _prepare_fdr_filters(df_fdr_filter):
 
 
 def _load_all_pvalues(results_dir, uniprot_filter_list, aa_pos_filters, pval_file,
-                      group=None, mu_mode=False):
+                      group=None, mu_mode=False, with_totals=False):
     """Load both observed and null p-values from HDF5 file with consistent filtering."""
     to_concat = []
     null_pvals_dict = {}
@@ -57,7 +63,7 @@ def _load_all_pvalues(results_dir, uniprot_filter_list, aa_pos_filters, pval_fil
         logger.info('Reading observed and null p-values')
         for uniprot_id in uniprot_ids:
             # Load observed p-values
-            df = read_p_values(node, uniprot_id, mu_mode=mu_mode)
+            df = read_p_values(node, uniprot_id, mu_mode=mu_mode, with_totals=with_totals)
             
             # Load null p-values
             null_pvals_one_uniprot = node[f'{uniprot_id}_null_pval'][:]
@@ -158,7 +164,8 @@ def _compute_fwer(df_pvals, null_pvals_dict, uniprot_ids, n_sims, chunk_size=50)
     return fwer
 
 
-def _apply_corrections(df_pvals, false_discoveries, fwer, mu_mode=False):
+def _apply_corrections(df_pvals, false_discoveries, fwer, mu_mode=False,
+                       fdr_cutoff=None, or_ci_level=None, group=None):
     """Apply FDR and FWER corrections and format results."""
     logger.info('Applying FDR and FWER corrections')
     
@@ -171,9 +178,18 @@ def _apply_corrections(df_pvals, false_discoveries, fwer, mu_mode=False):
     df_pvals['fwer'] = fwer
     
     if mu_mode:
-        return df_pvals[['uniprot_id', 'aa_pos', 'p_value', 'fdr', 'fwer',
-                         'nbhd_case', 'nbhd_expected', 'obs_exp', 'radius']]
-    return df_pvals[['uniprot_id', 'aa_pos', 'p_value', 'fdr', 'fwer', 'nbhd_case', 'nbhd_control', 'ratio', 'radius']]
+        cols = ['uniprot_id', 'aa_pos', 'p_value', 'fdr', 'fwer',
+                'nbhd_case', 'nbhd_expected', 'obs_exp', 'radius']
+        if or_ci_level:
+            df_pvals = add_obs_exp_ci(df_pvals, fdr_cutoff, or_ci_level, group)
+            cols = cols + obs_exp_columns(group)
+        return df_pvals[cols]
+    base_cols = ['uniprot_id', 'aa_pos', 'p_value', 'fdr', 'fwer', 'nbhd_case',
+                 'nbhd_control', 'ratio', 'radius']
+    if or_ci_level:
+        df_pvals = add_odds_ratio_ci(df_pvals, fdr_cutoff, or_ci_level)
+        base_cols = base_cols + OR_COLUMNS
+    return df_pvals[base_cols]
 
 
 def summarize_results(df_results, fdr_cutoff, fwer_cutoff=0.05):
@@ -197,7 +213,8 @@ def summarize_results(df_results, fdr_cutoff, fwer_cutoff=0.05):
 
 
 def compute_fdr(results_dir, fdr_cutoff, df_fdr_filter, reference_dir, pval_file,
-                large_p_threshold=0.05, group=None, mu_mode=False, gene_file=None):
+                large_p_threshold=0.05, group=None, mu_mode=False, gene_file=None,
+                or_ci_level=None):
     """
     Compute False Discovery Rate and Family-Wise Error Rate corrections for scan test results.
     
@@ -214,6 +231,9 @@ def compute_fdr(results_dir, fdr_cutoff, df_fdr_filter, reference_dir, pval_file
         gene_file: optional file name, relative to results_dir, for the gene-level
             p-values (the within-gene FWER; see gene_pvalues). Computed from the null
             arrays this function already holds, so it costs no extra read.
+        or_ci_level: if set, add effect-size CIs for neighborhoods with fdr < fdr_cutoff
+            (see odds_ratio): odds_ratio/or_ci_low/or_ci_high for the case/control scan and,
+            stratified, for CMH; obs_exp_raw_{group} and its CI in mutation-rate mode.
         
     Returns:
         DataFrame with FDR and FWER corrected results
@@ -222,10 +242,16 @@ def compute_fdr(results_dir, fdr_cutoff, df_fdr_filter, reference_dir, pval_file
     
     # Prepare filtering criteria
     uniprot_filter_list, aa_pos_filters = _prepare_fdr_filters(df_fdr_filter)
+
+    # A CMH scan has no pooled 2x2 table: its odds ratio is stratified and read back from
+    # per-stratum counts after the FDR step.
+    is_cmh = bool(or_ci_level) and _is_cmh_file(results_dir, pval_file)
+    pooled_or_ci_level = None if is_cmh else or_ci_level
     
     # Load both observed and null p-values
     df_pvals, null_pvals_dict, uniprot_ids, n_sims = _load_all_pvalues(
-        results_dir, uniprot_filter_list, aa_pos_filters, pval_file, group, mu_mode
+        results_dir, uniprot_filter_list, aa_pos_filters, pval_file, group, mu_mode,
+        with_totals=bool(pooled_or_ci_level),
     )
     
     # Gene-level p-values, before the columns get subset away. Computed here rather
@@ -243,7 +269,8 @@ def compute_fdr(results_dir, fdr_cutoff, df_fdr_filter, reference_dir, pval_file
     fwer = _compute_fwer(df_pvals, null_pvals_dict, uniprot_ids, n_sims)
     
     # Apply both corrections
-    df_results = _apply_corrections(df_pvals, false_discoveries, fwer, mu_mode)
+    df_results = _apply_corrections(df_pvals, false_discoveries, fwer, mu_mode,
+                                    fdr_cutoff=fdr_cutoff, or_ci_level=pooled_or_ci_level, group=group)
     
     # Add gene name
     df_gene = pd.read_csv(f'{reference_dir}/protein_sequence_guide.tsv', sep='\t')
@@ -262,6 +289,9 @@ def compute_fdr(results_dir, fdr_cutoff, df_fdr_filter, reference_dir, pval_file
         df_genes.to_csv(gene_path, sep='\t', index=False)
         logger.info(f'Wrote gene-level p-values for {len(df_genes)} genes to {gene_path}')
     
+    if is_cmh:
+        df_results = add_cmh_or_ci(df_results, results_dir, pval_file, fdr_cutoff, or_ci_level)
+
     # Summarize and return results
     summarize_results(df_results, fdr_cutoff)
     

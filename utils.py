@@ -344,7 +344,7 @@ def write_dataset(fid, name, data, clevel=5):
     )
 
 
-def read_p_values(fid, uniprot_id, mu_mode=False):
+def read_p_values(fid, uniprot_id, mu_mode=False, with_totals=False):
     """
     Reads the p values for one uniprot_id from an HDF5 results file,
     with the exception of the null values.
@@ -352,6 +352,10 @@ def read_p_values(fid, uniprot_id, mu_mode=False):
     When mu_mode is True the second column of the _nbhd dataset holds the expected
     de novo count under that test's null rather than a control allele count, and the
     reported effect size is a regularized observed/expected ratio.
+
+    with_totals adds the gene's allele totals n_case_total (and n_control_total, case/control
+    only), summed from `_original`: the margins the p-value used, unlike the sums of `_nbhd`,
+    which count an allele once per neighborhood containing it. NaN if `_original` is absent.
     """
     pvalue_data = fid[uniprot_id][:]
     case_control = fid[f'{uniprot_id}_nbhd'][:]
@@ -365,6 +369,12 @@ def read_p_values(fid, uniprot_id, mu_mode=False):
     base = {'uniprot_id': uniprot_id,
             'aa_pos': np.arange(1, pvalue_data.shape[0]+1),
             'p_value': pvalue_data[:, 0]}
+
+    if with_totals:
+        original = fid[f'{uniprot_id}_original'][:] if f'{uniprot_id}_original' in fid else None
+        base['n_case_total'] = np.nan if original is None else float(original[:, 0].sum())
+        if not mu_mode:
+            base['n_control_total'] = np.nan if original is None else float(original[:, 1].sum())
 
     if mu_mode:
         base.update({'obs_exp': (nbhd_case + 1) / (second + 1),
@@ -705,14 +715,14 @@ def parse_pymol_positions(pymol_str):
     return positions
 
 
-def get_nbhd_info(df_rvas, uniprot_id, aa_pos, reference_dir, radius, pae_cutoff):
+def get_nbhd_info(df_rvas, uniprot_id, aa_pos, reference_dir, radius, pae_cutoff, mutation_rate_mode=False):
     """
-    For a given UniProt ID (str) and neighborhood center (int), returns the following: 
+    For a given UniProt ID (str) and neighborhood center (int), returns:
     1. a list of residue positions in the neighborhood (list of integers)
-    2. a dataframe case variant residue positions in the neighborhood
-        - variant genetic coordinates; amino acid position, reference, and alternate; and allele count
-    3. a dataframe control variant residue positions in the neighborhood
-        - variant genetic coordinates; amino acid position, reference, and alternate; and allele count
+    2. a dataframe of the case variants on those residues
+        - variant ID, amino acid position, reference and alternate, and allele count
+    3. the same for control variants, or None in mutation-rate mode (mutation_rate_mode=True),
+       where there is no control cohort
     """
     pdb_pae_file_pos_guide = f'{reference_dir}/pdb_pae_file_pos_guide.tsv'
     pdb_dir = f'{reference_dir}/pdb_files/'
@@ -728,24 +738,15 @@ def get_nbhd_info(df_rvas, uniprot_id, aa_pos, reference_dir, radius, pae_cutoff
     df_rvas_nbhd = df_rvas_u[df_rvas_u.aa_pos.isin(nbhd)]
     # all case variants on neighborhood residues
     df_rvas_case = df_rvas_nbhd[df_rvas_nbhd.ac_case>0]
-    # all control variants on neighborhood residues
-    df_rvas_cntrl = df_rvas_nbhd[df_rvas_nbhd.ac_control>0]
-
     cases = df_rvas_case[['Variant ID', 'aa_pos','ac_case', 'aa_ref', 'aa_alt']].reset_index(drop=True)
-    cntrls = df_rvas_cntrl[['Variant ID', 'aa_pos', 'ac_control', 'aa_ref', 'aa_alt']].reset_index(drop=True)
+    cntrls = None
+    if not mutation_rate_mode:
+        # all control variants on neighborhood residues
+        df_rvas_cntrl = df_rvas_nbhd[df_rvas_nbhd.ac_control>0]
+        cntrls = df_rvas_cntrl[['Variant ID', 'aa_pos', 'ac_control', 'aa_ref', 'aa_alt']].reset_index(drop=True)
 
     # alternative option - function takes in list of aa_pos (aa_list) and calcs nbhd for each of them
     # could also take in no list of pos and just return neighborhoods of whole protein
-    # aa_array = np.array(aa_list) - 1  # convert to 0-based indices
-    # # Get a boolean mask for rows in adjacency_matrix
-    # submatrix = adjacency_matrix[aa_array, :]  # shape: (len(aa_list), n_res)
-    # # Convert each row's "1"s to residue numbers
-    # residues = [list(np.where(row == 1)[0] + 1) for row in submatrix]
-    # return pd.DataFrame({
-    #     'uniprot_id': uniprot_id,
-    #     'aa_pos': aa_list,
-    #     'residues': residues
-    
     return nbhd, cases, cntrls
 
 

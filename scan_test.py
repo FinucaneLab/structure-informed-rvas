@@ -616,6 +616,7 @@ def scan_test(
     stats=None,
     exclusive=False,
     gene_file=None,
+    or_ci_level=None,
 ):
     """
     Perform scan test analysis on protein structure data.
@@ -634,6 +635,9 @@ def scan_test(
 
     `gene_file`: optional name for the gene-level p-value table (the within-gene
     FWER), written alongside fdr_file. See gene_pvalues.
+
+    `or_ci_level`: if set, the FDR file gains odds_ratio, or_ci_low and or_ci_high for
+    neighborhoods below fdr_cutoff. See odds_ratio.
     
     Main orchestration function for the structure-informed rare variant association study.
     Processes variants across proteins and computes statistical associations with 3D neighborhoods.
@@ -644,7 +648,7 @@ def scan_test(
     # Handle FDR-only mode
     if fdr_only:
         df_results = compute_fdr(results_dir, fdr_cutoff, df_fdr_filter, reference_dir,
-                                 pval_file, gene_file=gene_file)
+                                 pval_file, gene_file=gene_file, or_ci_level=or_ci_level)
         df_results.to_csv(f'{results_dir}/{fdr_file}', sep='\t', index=False)
         return set()
 
@@ -713,7 +717,7 @@ def scan_test(
             else:
                 fdr_filter = df_fdr_filter[df_fdr_filter.uniprot_id.isin(scanned)]
             df_results = compute_fdr(results_dir, fdr_cutoff, fdr_filter, reference_dir,
-                                     pval_file, gene_file=gene_file)
+                                     pval_file, gene_file=gene_file, or_ci_level=or_ci_level)
             df_results.to_csv(f'{results_dir}/{fdr_file}', sep='\t', index=False)
             log_counts('Neighborhoods tested (FDR/FWER pool)',
                        df_scanned[df_scanned.uniprot_id.isin(df_results.uniprot_id)],

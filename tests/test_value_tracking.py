@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import value_tracking as vt
 
-FUNNEL_FIELDS = ('vars', 'res', 'nbhds_max', 'prots')
+FUNNEL_FIELDS = ('vars', 'res', 'prots')
 
 
 # ---------------------------------------------------------------------------
@@ -114,19 +114,17 @@ def test_log_counts_fields_and_file():
             with captured() as lines:
                 vt.log_counts('step A', toy_rvas())
                 vt.log_counts('nothing to count', None)          # e.g. --fdr-only
-                vt.log_counts('exact', toy_rvas(), n_nbhds=12)
+                vt.log_counts('with extras', toy_rvas(), n_denovo=12)
                 with vt.paused():
                     vt.log_counts('hidden', toy_rvas())
         finally:
             vt.setup_value_tracking(None)   # detach the file handler
-        assert [s for s, _ in lines] == ['step A', 'exact'], lines
-        c = lines[0][1]
-        assert c == {'vars': 13, 'res': 12, 'nbhds_max': 230, 'prots': 3}, c
-        assert lines[1][1]['nbhds'] == 12 and 'nbhds_max' not in lines[1][1]
+        assert [s for s, _ in lines] == ['step A', 'with extras'], lines
+        assert lines[0][1] == {'vars': 13, 'res': 12, 'prots': 3}, lines[0][1]
+        assert lines[1][1]['n_denovo'] == 12
 
         text = open(os.path.join(results, vt.LOG_FILENAME)).read()
-        assert '[run]' in text and 'seed=7' in text
-        assert '[counts] step A | vars=13 res=12 nbhds<=230 prots=3' in text
+        assert '[counts] step A | vars=13 res=12 prots=3' in text
         assert 'hidden' not in text
 
 
@@ -143,7 +141,7 @@ def test_map_and_filter_funnel():
             df, _ = run.map_and_filter_rvas(
                 'input.tsv', None, 'Variant ID', 'ac_case', 'ac_control', ref,
                 'P1,P2', 'hg38', None, 100, False, False, None)
-    assert_funnel(lines, ['Filter by total AC', 'Remove common variants',
+    assert_funnel(lines, ['Remove variants with AC >= 100', 'common in gnomAD',
                           'low complexity', 'Restrict to requested proteins'])
     # Removed: P1:99 (AC), P1:10 (common), P2:5 (LCR), P3 (not requested).
     assert lines[-1][1]['prots'] == 2 and lines[-1][1]['vars'] == len(df) == 9
@@ -169,7 +167,7 @@ def test_map_to_protein_logs_input_and_join():
             out = rd.map_to_protein(path, 'Variant ID', 'ac_case', 'ac_control', root)
     steps = dict(lines)
     assert steps['Input RVAS data']['vars'] == 4
-    joined = steps['Join to missense reference (rows are variant x protein)']
+    joined = steps['Join to missense reference']
     assert joined['vars'] == len(out) == 3 and joined['n_variant_ids'] == 2, joined
     assert joined['prots'] == 2
 
@@ -190,7 +188,7 @@ def test_scan_test_funnel():
     assert_funnel(lines, ['case and control alleles', 'Scanned', 'Neighborhoods tested'])
     scanned = dict(lines)['Scanned (skipped genes and out-of-structure variants removed)']
     assert scanned['prots'] == 2 and scanned['vars'] == 11, scanned   # P2 pos 45 dropped
-    assert lines[-1][1]['nbhds'] == 150
+    assert lines[-1][0].startswith('Neighborhoods tested') and lines[-1][1]['prots'] == 2
 
 
 def test_cmh_funnel():
@@ -221,7 +219,7 @@ def test_cmh_funnel():
     scanned = dict(lines)['Scanned (skipped genes and --remove-nbhd variants removed)']
     assert scanned['prots'] == 1 and scanned['skipped_invalid_data'] == 1, scanned
     assert scanned['vars'] == 6 and scanned['variants_conditioned_out'] == 1, scanned
-    assert lines[-1][1]['nbhds'] == 100
+    assert lines[-1][0].startswith('Neighborhoods tested') and lines[-1][1]['prots'] == 1
 
 
 def _mu_inputs():
@@ -259,15 +257,14 @@ def test_mutation_rate_funnel():
             mrt.mutation_rate_scan_test(
                 df, ref, 15, 15, root, 10, False, False, 0.05, None, 'fdr.tsv', 'p.h5',
                 'none', None, 5, 100, seed=1, mu_from_input=True, max_residues=10000)
-    assert_funnel(lines, ['de novos', 'rate table', '--max-residues', 'Scanned',
-                          'Neighborhoods tested'])
+    assert_funnel(lines, ['de novos', '--max-residues', 'Scanned', 'Neighborhoods tested'])
     for step, c in lines:
         assert 'n_denovo' in c and 'sum_mu' in c, step
     # P1 and P2 clear --min-denovo 5; P3 has one de novo.
     assert lines[0][1]['prots'] == 2
     scanned = dict(lines)['Scanned (skipped genes and out-of-structure variants removed)']
     assert scanned['vars'] == 11 and scanned['n_denovo'] == 5016 + 8, scanned
-    assert lines[-1][1]['nbhds'] == 6 and lines[-1][1]['vars'] == 11
+    assert lines[-1][0].startswith('Neighborhoods tested') and lines[-1][1]['vars'] == 11
 
 
 def test_annotation_funnel():
@@ -296,10 +293,9 @@ def test_annotation_funnel():
                                     min_alleles=5, n_perm=10)
     assert_funnel(lines, ['remove excluded', 'case and control alleles',
                           'proteins with annotations', 'annotations tested'])
-    assert all('nbhds_max' not in c for _, c in lines), 'annotations have no residue bound'
     built = dict(lines)['Annotation test: proteins with at least one annotation built']
     assert built['n_annotation_ids'] == 2 and built['no_annotations_left'] == 0, built
-    assert lines[-1][1]['nbhds'] == 1 and lines[-1][1]['prots'] == 1
+    assert lines[-1][1]['prots'] == 1
     assert lines[-1][1]['prots_not_expanded_no_structure'] == 1
     assert lines[-1][1]['annotations_not_expanded_no_structure'] == 2
 

@@ -11,6 +11,7 @@ from read_data import map_to_protein, filter_by_total_ac
 from logger_config import get_logger
 from value_tracking import log_counts, setup_value_tracking
 from scan_test import DEFAULT_MIN_RETAINED
+from odds_ratio import validate_ci_level
 from utils import (DEFAULT_CONDITIONING_RADIUS, DEFAULT_MIN_ALLELES,
                    best_radius_for_hit, get_nbhd_info)
 from annotation_test_permutation import (
@@ -740,6 +741,18 @@ if __name__ == '__main__':
         help='fdr cutoff for summarizing results'
     )
     parser.add_argument(
+        '--or-ci-level',
+        type=float,
+        nargs='?',
+        const=0.95,
+        default=0,
+        metavar='LEVEL',
+        help='add effect-size CIs (odds ratio; obs/exp in the mutation-rate tests) on results '
+             'with fdr < --fdr-cutoff; other rows are NaN. Off by default; the bare flag uses '
+             '0.95. To add them to an existing scan, rerun with --fdr-only --or-ci-level. '
+             'Conditional on selection; not adjusted for the scan (see README).'
+    )
+    parser.add_argument(
         '--remove-nbhd',
         type=str,
         default=None,
@@ -941,6 +954,9 @@ if __name__ == '__main__':
     if not (0 < args.fdr_cutoff < 1):
         raise ValueError(f"FDR cutoff must be between 0 and 1, got {args.fdr_cutoff}")
 
+    validate_ci_level(args.or_ci_level)
+    args.or_ci_level = args.or_ci_level or None   # 0 means off
+
     # --gene-pvals is wired into the case/control scans only. Silently writing no
     # file would surface much later as "--cct matched no files", so the unsupported
     # combinations are refused here, the way the other mode conflicts are.
@@ -961,6 +977,25 @@ if __name__ == '__main__':
                 f'--gene-pvals is not supported with {unsupported}. Gene-level '
                 'p-values are written by the case/control scans (Fisher and CMH) '
                 'and by --fdr-only over their p-value files.')
+
+    # --or-ci-level is opt-in, so a mode that cannot produce intervals is refused rather
+    # than leaving a results file with none in it, the way --gene-pvals is above.
+    if args.or_ci_level:
+        unsupported = None
+        if args.components:
+            unsupported = '--components, which only rebuilds a component table'
+        elif args.conditional:
+            unsupported = 'the conditional scan (--conditional)'
+        elif args.no_fdr and (args.run_3dnt or args.fdr_only):
+            unsupported = '--no-fdr, which runs no FDR step to compute them in'
+        elif not (args.run_3dnt or args.fdr_only or args.annotation_file is not None):
+            unsupported = ('this mode (e.g. --combine-pval-files, --cct, --get-nbhd), '
+                           'which writes no FDR table')
+        if unsupported is not None:
+            raise ValueError(
+                f'--or-ci-level is not supported with {unsupported}. Intervals are added '
+                'by the scans (--run-3dnt), by --fdr-only over an existing p-value file, '
+                'and by the annotation test (--annotation-file).')
 
     # A clamp of 0 would drive every input to 0 and surface as "CCT input must lie in
     # (0, 1]", blaming the gene-level file for a bad flag; above 1 it silently does
@@ -1300,7 +1335,7 @@ if __name__ == '__main__':
             args.rate_calibration_genes, args.min_denovo, args.n_trios, args.seed,
             args.mu_residue_file, args.mu_col is not None, args.min_mu_coverage,
             args.max_residues, args.simulate_null_from_mu, args.test_direction,
-            conditioning,
+            conditioning, or_ci_level=args.or_ci_level,
         )
         did_nothing = False
 
@@ -1309,7 +1344,7 @@ if __name__ == '__main__':
         from empirical_fdr import compute_fdr
         df_results = compute_fdr(args.results_dir, args.fdr_cutoff, df_filter,
                                  args.reference_dir, args.pval_file,
-                                 gene_file=gene_file)
+                                 gene_file=gene_file, or_ci_level=args.or_ci_level)
         df_results.to_csv(f'{args.results_dir}/{args.fdr_file}', sep='\t', index=False)
         did_nothing = False
 
@@ -1370,6 +1405,7 @@ if __name__ == '__main__':
             args.simulate_null_from_mu,
             args.test_direction,
             conditioning,
+            or_ci_level=args.or_ci_level,
         )
         did_nothing = False
 
@@ -1398,6 +1434,7 @@ if __name__ == '__main__':
             args.min_alleles,
             exclusive=args.exclusive_variants,
             gene_file=gene_file,
+            or_ci_level=args.or_ci_level,
         )
         did_nothing = False
 
@@ -1424,6 +1461,7 @@ if __name__ == '__main__':
             args.min_alleles,
             exclusive=args.exclusive_variants,
             gene_file=gene_file,
+            or_ci_level=args.or_ci_level,
         )
         did_nothing = False
     
@@ -1524,6 +1562,8 @@ if __name__ == '__main__':
             result_fn=args.annotation_result_fn,
             min_alleles=args.min_alleles,
             exclusive=args.exclusive_variants,
+            or_ci_level=args.or_ci_level,
+            fdr_cutoff=args.fdr_cutoff,
             **mu_kwargs,
         )
         did_nothing = False
@@ -1553,13 +1593,20 @@ if __name__ == '__main__':
                         nbhd_radius = float(row_match.iloc[0]['radius'])
         else:
             nbhd_radius = args.neighborhood_radius
-        nbhd, cases, cntrls = get_nbhd_info(df_rvas, args.uniprot_id, args.aa_pos, args.reference_dir, nbhd_radius, args.pae_cutoff)
+        nbhd, cases, cntrls = get_nbhd_info(df_rvas, args.uniprot_id, args.aa_pos, args.reference_dir, nbhd_radius, args.pae_cutoff, mutation_rate_mode)
+        out_dir = args.results_dir or '.'
+        os.makedirs(out_dir, exist_ok=True)
+        out_path = os.path.join(out_dir, f'{args.uniprot_id}_{args.aa_pos}_nbhd_variants.tsv')
+        # In mutation-rate mode there is no control cohort, so the file holds the cases only.
+        pd.concat([cases] if cntrls is None else [cases, cntrls], ignore_index=True) \
+            .to_csv(out_path, sep='\t', index=False)
         print('Residues in neighborhood:')
         print(nbhd)
         print('Case Variants in neighborhood:')
         print(cases)
         print('Control Variants in neighborhood:')
-        print(cntrls)
+        print('Mutation rate model used: no control variants to report' if cntrls is None else cntrls)
+        print(f'Variants written to {out_path}')
         did_nothing = False
     
     elif args.cct is not None:
