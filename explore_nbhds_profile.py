@@ -219,7 +219,13 @@ def compute_betahat_profile(df_mapped_trait, protein, adj_by_radius, shrink_k=5.
     This is the betahat analogue of the pseudocount regularization already
     applied to the ClinVar case/control ratio (see compute_clinvar_profile):
     shrink_k plays the same role as that pseudocount, and its effect vanishes
-    as n_betahat grows.
+    as n_betahat grows. Also includes mean_betahat_outside/mean_betahat_diff/
+    se_betahat_diff: the mean betahat of variants OUTSIDE the neighborhood
+    (rest of the protein), the difference mean_betahat - mean_betahat_outside
+    (--q-diff-mean), and its SE from pooling the in- and outside-neighborhood
+    variances as if independent (the two groups are a disjoint partition of
+    the protein's variants, so this is the usual two-sample-difference SE,
+    not an approximation across overlapping sets).
     """
     df_p = df_mapped_trait[df_mapped_trait.uniprot_id == protein]
     if df_p.empty or len(df_p) == 0:
@@ -229,6 +235,9 @@ def compute_betahat_profile(df_mapped_trait, protein, adj_by_radius, shrink_k=5.
     base, base_sq, nulls, nulls_sq, n_per_residue = get_betahats_per_residue(df_p, n_res, n_sims=0)
     sum_mat = np.column_stack([base, nulls])
     sumsq_mat = np.column_stack([base_sq, nulls_sq])
+    total_n = float(len(df_p))
+    total_sum = float(base.sum())
+    total_sumsq = float(base_sq.sum())
 
     rows = []
     for radius, adj in adj_by_radius.items():
@@ -236,12 +245,21 @@ def compute_betahat_profile(df_mapped_trait, protein, adj_by_radius, shrink_k=5.
         n_in = np.asarray(n_nbhd).flatten()
         s = sum_nbhd[:, 0]
         ssq = sumsq_nbhd[:, 0]
+        n_out = total_n - n_in
+        s_out = total_sum - s
+        ssq_out = total_sumsq - ssq
 
         with np.errstate(divide='ignore', invalid='ignore'):
             mean = np.where(n_in > 0, s / np.maximum(n_in, 1), np.nan)
             var = np.where(n_in > 1, (ssq - n_in * mean ** 2) / np.maximum(n_in - 1, 1), np.nan)
             se = np.where(n_in > 1, np.sqrt(np.maximum(var, 0) / n_in), np.nan)
             mean_shrunk = n_in * np.nan_to_num(mean, nan=0.0) / (n_in + shrink_k)
+
+            mean_out = np.where(n_out > 0, s_out / np.maximum(n_out, 1), np.nan)
+            var_out = np.where(n_out > 1, (ssq_out - n_out * mean_out ** 2) / np.maximum(n_out - 1, 1), np.nan)
+            se_out = np.where(n_out > 1, np.sqrt(np.maximum(var_out, 0) / n_out), np.nan)
+            mean_diff = mean - mean_out
+            se_diff = np.sqrt(se ** 2 + se_out ** 2)
 
         for i in range(n_res):
             rows.append({
@@ -250,6 +268,9 @@ def compute_betahat_profile(df_mapped_trait, protein, adj_by_radius, shrink_k=5.
                 'mean_betahat': float(mean[i]),
                 'mean_betahat_shrunk': float(mean_shrunk[i]),
                 'se_betahat': float(se[i]),
+                'mean_betahat_outside': float(mean_out[i]),
+                'mean_betahat_diff': float(mean_diff[i]),
+                'se_betahat_diff': float(se_diff[i]),
                 'radius': radius,
             })
     return rows
@@ -520,8 +541,100 @@ def _spearman_with_circular_perm(x, y, n_perm=1000, min_n=5, seed=0):
     return rho, n_pairs, perm_pvalue
 
 
+def load_radius_specific_fdr(fdr_template, radius):
+    """
+    Read a radius-specific FDR file -- same schema as --fdr-results-file
+    (uniprot_id, cluster, aa_pos, fdr, ...) or --clinvar-fdr-file (uniprot_id,
+    aa_pos, fdr, ...), but produced by running the scan at ONE fixed radius
+    (not 'multiple-big'/'multiple-small'), so fdr reflects nominal
+    significance at that radius alone, before any cross-radius Cauchy/HMP
+    combination. fdr_template must contain a {radius} placeholder, e.g.
+    'results/radius_{radius}/fdr.tsv'. Returns the raw DataFrame, or None
+    (with a logged warning) if the file for this radius doesn't exist.
+    """
+    path = fdr_template.format(radius=radius)
+    if not os.path.exists(path):
+        logger.warning(f"Radius-specific FDR file not found, skipping markers for this radius: {path}")
+        return None
+    df = pd.read_csv(path, sep='\t')
+    if 'cluster' in df.columns:
+        df['cluster'] = df['cluster'].astype(str)
+    return df
+
+
+def _trait_radius_tier_masks(df_fdr, uid, aa_pos_array, disc_cluster, fdr_strong=0.05, fdr_weak=0.1):
+    """
+    From a radius-specific trait FDR dataframe (see load_radius_specific_fdr),
+    return four boolean masks aligned to aa_pos_array: (disc_strong,
+    disc_weak, other_strong, other_weak). 'discovery' = cluster ==
+    disc_cluster; 'other' = any other cluster, with positions already
+    counted under discovery excluded (same precedence as the baked-in
+    is_significant_discovery/is_significant_other_trait columns). strong:
+    fdr<=fdr_strong (filled marker); weak: fdr_strong<fdr<=fdr_weak (white
+    marker, colored edge).
+    """
+    n = len(aa_pos_array)
+    empty = np.zeros(n, dtype=bool)
+    if df_fdr is None or 'cluster' not in df_fdr.columns:
+        return empty, empty, empty, empty
+    sub = df_fdr[df_fdr['uniprot_id'] == uid]
+    if len(sub) == 0:
+        return empty, empty, empty, empty
+
+    disc_sub = sub[sub['cluster'] == str(disc_cluster)]
+    disc_fdr = disc_sub.groupby('aa_pos')['fdr'].min()
+    disc_vals = np.array([disc_fdr.get(p, np.nan) for p in aa_pos_array])
+    disc_strong = disc_vals <= fdr_strong
+    disc_weak = (disc_vals > fdr_strong) & (disc_vals <= fdr_weak)
+
+    other_sub = sub[sub['cluster'] != str(disc_cluster)]
+    other_fdr = other_sub.groupby('aa_pos')['fdr'].min()
+    other_vals = np.array([other_fdr.get(p, np.nan) for p in aa_pos_array])
+    other_strong = (other_vals <= fdr_strong) & ~disc_strong & ~disc_weak
+    other_weak = (other_vals > fdr_strong) & (other_vals <= fdr_weak) & ~disc_strong & ~disc_weak
+
+    return disc_strong, disc_weak, other_strong, other_weak
+
+
+def _clinvar_radius_tier_masks(df_fdr, uid, aa_pos_array, fdr_strong=0.05, fdr_weak=0.1):
+    """Same as _trait_radius_tier_masks but for ClinVar (no cluster split)."""
+    n = len(aa_pos_array)
+    empty = np.zeros(n, dtype=bool)
+    if df_fdr is None:
+        return empty, empty
+    sub = df_fdr[df_fdr['uniprot_id'] == uid]
+    if len(sub) == 0:
+        return empty, empty
+    fdr_by_pos = sub.groupby('aa_pos')['fdr'].min()
+    vals = np.array([fdr_by_pos.get(p, np.nan) for p in aa_pos_array])
+    strong = vals <= fdr_strong
+    weak = (vals > fdr_strong) & (vals <= fdr_weak)
+    return strong, weak
+
+
+def _scatter_tiered(ax, x, y, strong_mask, weak_mask, marker, color, label_prefix, zorder=10,
+                     fdr_strong=0.05, fdr_weak=0.1):
+    """
+    Plot significance markers at two tiers: strong (filled, facecolor=color)
+    for fdr<=fdr_strong, and weak (white face, colored edge) for
+    fdr_strong<fdr<=fdr_weak. Skips a tier with no points (no empty legend
+    entry).
+    """
+    size = 50 if marker == 'o' else 45
+    if strong_mask.any():
+        ax.scatter(x[strong_mask], y[strong_mask], color=color, marker=marker,
+                   s=size, zorder=zorder, edgecolor='black', linewidth=0.6,
+                   label=f'{label_prefix} (FDR<={fdr_strong:g}, n={int(strong_mask.sum())})')
+    if weak_mask.any():
+        ax.scatter(x[weak_mask], y[weak_mask], facecolor='white', marker=marker,
+                   s=size, zorder=zorder, edgecolor=color, linewidth=1.2,
+                   label=f'{label_prefix} ({fdr_strong:g}<FDR<={fdr_weak:g}, n={int(weak_mask.sum())})')
+
+
 def _plot_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None, value_col='mean_betahat',
-                    n_perm=1000, annotate=True, norm='zscore', abs_corr=False):
+                    n_perm=1000, annotate=True, norm='zscore', abs_corr=False, radius_specific=False,
+                    trait_radius_fdr_template=None, clinvar_radius_fdr_template=None,
+                    fdr_strong=0.05, fdr_weak=0.1):
     """
     One page per (protein, radius): normalized trait profile vs. normalized
     ClinVar ratio (normalization method set by norm: 'zscore', 'minmax', or
@@ -537,12 +650,22 @@ def _plot_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None, value_col='
     negative, since the sign of that correlation is just a convention of how
     the trait/ratio happen to be coded; the title then reports the
     (now-positive) correlation and notes that the trait was flipped.
+
+    If radius_specific is True, significance markers ignore the baked-in
+    is_significant_discovery/is_significant_other_trait/is_significant_clinvar
+    columns (computed from a cross-radius-combined FDR) and instead use
+    trait_radius_fdr_template/clinvar_radius_fdr_template -- per-radius FDR
+    files (see load_radius_specific_fdr) read fresh for whichever radius is
+    being plotted -- with two tiers: a filled marker for fdr<=fdr_strong, and
+    a white-faced marker for fdr_strong<fdr<=fdr_weak.
     """
     plt, PdfPages = _import_matplotlib()
     df_trait = _apply_nbhd_subset(df_trait, nbhd_subset, value_col)
     clinvar_value_col = value_col if value_col in df_clinvar.columns else 'mean_betahat'
     df_clinvar = _apply_nbhd_subset(df_clinvar, nbhd_subset, clinvar_value_col)
     annotation_cache = {}
+    trait_fdr_cache = {}
+    clinvar_fdr_cache = {}
     with PdfPages(pdf_path) as pdf:
         combos = df_trait[['uniprot_id', 'radius', 'trait']].drop_duplicates()
         for _, combo in combos.iterrows():
@@ -587,14 +710,26 @@ def _plot_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None, value_col='
             trait_label = f'trait {trait} ({value_col})'
             if flip_sign < 0:
                 trait_label += ', flipped'
-            ax.plot(t['aa_pos'], z_t, label=trait_label, color='tab:blue')
+            x_t = t['aa_pos'].to_numpy()
+            ax.plot(x_t, z_t, label=trait_label, color='tab:blue')
 
-            if 'is_significant_discovery' in t.columns:
+            if radius_specific:
+                disc_cluster = t['cluster'].iloc[0] if 'cluster' in t.columns else None
+                if radius not in trait_fdr_cache:
+                    trait_fdr_cache[radius] = load_radius_specific_fdr(trait_radius_fdr_template, radius)
+                disc_strong, disc_weak, other_strong, other_weak = _trait_radius_tier_masks(
+                    trait_fdr_cache[radius], protein, x_t, disc_cluster, fdr_strong, fdr_weak)
+                _scatter_tiered(ax, x_t, z_t, disc_strong, disc_weak, 'o', 'tab:blue',
+                                 'significant (discovery trait)', zorder=10,
+                                 fdr_strong=fdr_strong, fdr_weak=fdr_weak)
+                _scatter_tiered(ax, x_t, z_t, other_strong, other_weak, 'D', 'tab:blue',
+                                 'significant (other trait)', zorder=10,
+                                 fdr_strong=fdr_strong, fdr_weak=fdr_weak)
+            elif 'is_significant_discovery' in t.columns:
                 disc_mask = t['is_significant_discovery'].fillna(False).to_numpy()
                 other_mask = (t['is_significant_other_trait'].fillna(False).to_numpy()
                               if 'is_significant_other_trait' in t.columns
                               else np.zeros_like(disc_mask)) & ~disc_mask
-                x_t = t['aa_pos'].to_numpy()
                 if disc_mask.any():
                     ax.scatter(x_t[disc_mask], z_t[disc_mask], color='tab:blue', marker='o',
                                s=50, zorder=10, edgecolor='black', linewidth=0.6,
@@ -606,11 +741,19 @@ def _plot_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None, value_col='
 
             if len(c) > 0:
                 z_c = _normalize(c[clinvar_value_col].to_numpy(dtype=float), norm)
-                ax.plot(c['aa_pos'], z_c, label=f'ClinVar ({clinvar_value_col})', color='tab:red')
-                if 'is_significant_clinvar' in c.columns:
+                x_c = c['aa_pos'].to_numpy()
+                ax.plot(x_c, z_c, label=f'ClinVar ({clinvar_value_col})', color='tab:red')
+                if radius_specific:
+                    if radius not in clinvar_fdr_cache:
+                        clinvar_fdr_cache[radius] = load_radius_specific_fdr(clinvar_radius_fdr_template, radius)
+                    cv_strong, cv_weak = _clinvar_radius_tier_masks(
+                        clinvar_fdr_cache[radius], protein, x_c, fdr_strong, fdr_weak)
+                    _scatter_tiered(ax, x_c, z_c, cv_strong, cv_weak, 'o', 'tab:red',
+                                     'significant (ClinVar)', zorder=5,
+                                     fdr_strong=fdr_strong, fdr_weak=fdr_weak)
+                elif 'is_significant_clinvar' in c.columns:
                     cv_mask = c['is_significant_clinvar'].fillna(False).to_numpy()
                     if cv_mask.any():
-                        x_c = c['aa_pos'].to_numpy()
                         ax.scatter(x_c[cv_mask], z_c[cv_mask], color='tab:red', marker='o',
                                    s=50, zorder=5, edgecolor='black', linewidth=0.6,
                                    label=f'significant (ClinVar, n={int(cv_mask.sum())})')
@@ -639,9 +782,41 @@ def _plot_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None, value_col='
             plt.close(fig)
 
 
+def _set_signal_ylim(ax, y, log_scale=False, margin_frac=0.05):
+    """
+    Set the y-axis limits from the min/max of y (the plotted solid-line
+    signal) plus a margin, ignoring the CI band entirely -- so the CI can be
+    visually truncated at the axis edges rather than dictating the scale.
+    No-op if y has no finite values.
+    """
+    y = np.asarray(y, dtype=float)
+    y = y[np.isfinite(y)]
+    if len(y) == 0:
+        return
+    y_min, y_max = y.min(), y.max()
+    if log_scale:
+        if y_min <= 0:
+            return
+        factor = (y_max / y_min) ** margin_frac if y_max > y_min else 1.1
+        ax.set_ylim(y_min / factor, y_max * factor)
+    else:
+        span = y_max - y_min
+        pad = span * margin_frac if span > 0 else max(abs(y_max), 1.0) * margin_frac
+        ax.set_ylim(y_min - pad, y_max + pad)
+
+
+SE_COL_FOR_VALUE = {
+    'mean_betahat': 'se_betahat',
+    'mean_betahat_shrunk': 'se_betahat',
+    'mean_betahat_diff': 'se_betahat_diff',
+}
+
+
 def _plot_dual_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None,
                          value_col='mean_betahat', ci_z=1.96, annotate=True, norm='none',
-                         n_perm=1000):
+                         n_perm=1000, q_diff_mean=False, radius_specific=False,
+                         trait_radius_fdr_template=None, clinvar_radius_fdr_template=None,
+                         fdr_strong=0.05, fdr_weak=0.1):
     """
     One page per (protein, radius): trait and ClinVar signals on two stacked
     panels, with 95% CIs. Top panel: value_col +/- ci_z*se_betahat
@@ -667,14 +842,35 @@ def _plot_dual_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None,
     ClinVar, to the OR=1 reference value) so CI widths stay consistent
     rather than being independently re-normalized; the ClinVar y-axis
     switches to linear in this case.
+
+    Each panel's y-axis is scaled to the min/max of its own solid-line
+    signal (plus a 5% margin), not the CI -- so a wide CI band is visually
+    truncated at the axis edges rather than stretching the scale.
+
+    If q_diff_mean is True, the trait panel plots mean_betahat_diff (=
+    mean_betahat in the neighborhood minus the mean betahat of variants
+    outside it) in place of value_col, with its own se_betahat_diff for the
+    CI; this overrides value_col entirely for the trait panel.
+
+    If radius_specific is True, significance markers ignore the baked-in
+    is_significant_* columns and instead use trait_radius_fdr_template/
+    clinvar_radius_fdr_template -- per-radius FDR files read fresh for
+    whichever radius is being plotted -- with two tiers: a filled marker for
+    fdr<=fdr_strong, and a white-faced marker for fdr_strong<fdr<=fdr_weak.
+    See _plot_profiles/load_radius_specific_fdr for details.
     """
     if norm not in ('none',) and norm not in NORM_METHODS:
         raise ValueError(f"Unknown --norm '{norm}'; choices: 'none', {list(NORM_METHODS)}")
+    if q_diff_mean:
+        value_col = 'mean_betahat_diff'
+    se_col = SE_COL_FOR_VALUE.get(value_col, 'se_betahat')
     plt, PdfPages = _import_matplotlib()
-    df_trait = _apply_nbhd_subset(df_trait, nbhd_subset, value_col)
+    df_trait = _apply_nbhd_subset(df_trait, nbhd_subset, value_col, extra_cols=(se_col,))
     df_clinvar = _apply_nbhd_subset(df_clinvar, nbhd_subset, 'odds_ratio',
                                      extra_cols=('or_ci_low', 'or_ci_high'))
     annotation_cache = {}
+    trait_fdr_cache = {}
+    clinvar_fdr_cache = {}
     with PdfPages(pdf_path) as pdf:
         combos = df_trait[['uniprot_id', 'radius', 'trait']].drop_duplicates()
         for _, combo in combos.iterrows():
@@ -700,7 +896,7 @@ def _plot_dual_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None,
 
             x_t = t['aa_pos'].to_numpy()
             y_t = t[value_col].to_numpy(dtype=float)
-            se_t = t['se_betahat'].to_numpy(dtype=float) if 'se_betahat' in t.columns else np.full_like(y_t, np.nan)
+            se_t = t[se_col].to_numpy(dtype=float) if se_col in t.columns else np.full_like(y_t, np.nan)
             lo_t, hi_t = y_t - ci_z * se_t, y_t + ci_z * se_t
 
             rho = n_pairs = perm_p = np.nan
@@ -720,7 +916,19 @@ def _plot_dual_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None,
             ax_trait.fill_between(x_t, lo_t, hi_t, color='tab:blue', alpha=0.2, edgecolor='none',
                                    label=f'{ci_z}-sigma CI')
 
-            if 'is_significant_discovery' in t.columns:
+            if radius_specific:
+                disc_cluster = t['cluster'].iloc[0] if 'cluster' in t.columns else None
+                if radius not in trait_fdr_cache:
+                    trait_fdr_cache[radius] = load_radius_specific_fdr(trait_radius_fdr_template, radius)
+                disc_strong, disc_weak, other_strong, other_weak = _trait_radius_tier_masks(
+                    trait_fdr_cache[radius], protein, x_t, disc_cluster, fdr_strong, fdr_weak)
+                _scatter_tiered(ax_trait, x_t, y_t, disc_strong, disc_weak, 'o', 'tab:blue',
+                                 'significant (discovery trait)', zorder=10,
+                                 fdr_strong=fdr_strong, fdr_weak=fdr_weak)
+                _scatter_tiered(ax_trait, x_t, y_t, other_strong, other_weak, 'D', 'tab:blue',
+                                 'significant (other trait)', zorder=10,
+                                 fdr_strong=fdr_strong, fdr_weak=fdr_weak)
+            elif 'is_significant_discovery' in t.columns:
                 disc_mask = t['is_significant_discovery'].fillna(False).to_numpy()
                 other_mask = (t['is_significant_other_trait'].fillna(False).to_numpy()
                               if 'is_significant_other_trait' in t.columns
@@ -733,6 +941,7 @@ def _plot_dual_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None,
                     ax_trait.scatter(x_t[other_mask], y_t[other_mask], color='tab:blue', marker='D',
                                       s=45, zorder=10, edgecolor='black', linewidth=0.6,
                                       label=f'significant (other trait, n={int(other_mask.sum())})')
+            _set_signal_ylim(ax_trait, y_t)
             ax_trait.set_ylabel(f'{norm}-normalized {value_col}' if norm != 'none' else value_col)
             title = f'{protein} | radius={radius} | trait {trait}'
             if len(c) > 0:
@@ -762,12 +971,21 @@ def _plot_dual_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None,
                 ax_clinvar.axhline(ref_line, color='black', lw=0.8, linestyle='--')
                 if norm == 'none':
                     ax_clinvar.set_yscale('log')
-                if 'is_significant_clinvar' in c.columns:
+                if radius_specific:
+                    if radius not in clinvar_fdr_cache:
+                        clinvar_fdr_cache[radius] = load_radius_specific_fdr(clinvar_radius_fdr_template, radius)
+                    cv_strong, cv_weak = _clinvar_radius_tier_masks(
+                        clinvar_fdr_cache[radius], protein, x_c, fdr_strong, fdr_weak)
+                    _scatter_tiered(ax_clinvar, x_c, or_c, cv_strong, cv_weak, 'o', 'tab:red',
+                                     'significant (ClinVar)', zorder=10,
+                                     fdr_strong=fdr_strong, fdr_weak=fdr_weak)
+                elif 'is_significant_clinvar' in c.columns:
                     cv_mask = c['is_significant_clinvar'].fillna(False).to_numpy()
                     if cv_mask.any():
                         ax_clinvar.scatter(x_c[cv_mask], or_c[cv_mask], color='tab:red', marker='o',
                                            s=50, zorder=10, edgecolor='black', linewidth=0.6,
                                            label=f'significant (ClinVar, n={int(cv_mask.sum())})')
+                _set_signal_ylim(ax_clinvar, or_c, log_scale=(norm == 'none'))
             ax_clinvar.set_ylabel(f'{norm}-normalized odds ratio' if norm != 'none' else 'odds ratio (log scale)')
             if nbhd_subset:
                 ax_clinvar.set_title('neighborhood subset applied', fontsize=8, loc='right')
@@ -785,25 +1003,36 @@ def _plot_dual_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None,
 
 def plot_dual_profiles_from_files(trait_tsv, clinvar_tsv, plot_file, nbhd_subset=None,
                                    value_col='mean_betahat', ci_z=1.96, annotate=True,
-                                   norm='none', n_perm=1000):
+                                   norm='none', n_perm=1000, q_diff_mean=False,
+                                   radius_specific=False, trait_radius_fdr_template=None,
+                                   clinvar_radius_fdr_template=None, fdr_strong=0.05, fdr_weak=0.1):
     """
     Standalone replotting entry point for the dual-axis (trait/ClinVar) view:
     read the two tsvs already produced by --explore-nhbds-traits and
     generate the comparison PDF. See _plot_dual_profiles for details,
     including what norm='none'/'zscore'/'minmax'/'robust' does to each
-    panel's scale.
+    panel's scale, what q_diff_mean does to the trait panel, and what
+    radius_specific does to significance markers.
     """
     df_trait = pd.read_csv(trait_tsv, sep='\t')
     df_clinvar = pd.read_csv(clinvar_tsv, sep='\t')
-    if value_col not in df_trait.columns:
-        raise ValueError(f"--value-col '{value_col}' not found in {trait_tsv}; "
-                          f"available columns: {list(df_trait.columns)}")
+    effective_value_col = 'mean_betahat_diff' if q_diff_mean else value_col
+    if effective_value_col not in df_trait.columns:
+        raise ValueError(f"'{effective_value_col}' not found in {trait_tsv}; re-run "
+                          f"--explore-nhbds-traits with the updated script to get it "
+                          f"(available columns: {list(df_trait.columns)}).")
     if 'odds_ratio' not in df_clinvar.columns:
         raise ValueError(f"'odds_ratio' not found in {clinvar_tsv}; re-run "
                           f"--explore-nhbds-traits with the updated script to get it.")
+    if radius_specific and (trait_radius_fdr_template is None or clinvar_radius_fdr_template is None):
+        raise ValueError("--radius-specific requires both --trait-radius-fdr-template and "
+                          "--clinvar-radius-fdr-template.")
     _plot_dual_profiles(df_trait, df_clinvar, plot_file, nbhd_subset=nbhd_subset,
                          value_col=value_col, ci_z=ci_z, annotate=annotate, norm=norm,
-                         n_perm=n_perm)
+                         n_perm=n_perm, q_diff_mean=q_diff_mean, radius_specific=radius_specific,
+                         trait_radius_fdr_template=trait_radius_fdr_template,
+                         clinvar_radius_fdr_template=clinvar_radius_fdr_template,
+                         fdr_strong=fdr_strong, fdr_weak=fdr_weak)
     logger.info(f"Wrote dual-axis profile comparison plot to {plot_file}")
 
 
@@ -876,7 +1105,9 @@ def report_pvalue_correlation(df_profile, pvalues_h5, value_col, series_label):
 def plot_profiles_from_files(trait_tsv, clinvar_tsv, plot_file, nbhd_subset=None,
                               value_col='mean_betahat', n_perm=1000, annotate=True,
                               norm='zscore', abs_corr=False, trait_pvalues_h5=None,
-                              clinvar_pvalues_h5=None):
+                              clinvar_pvalues_h5=None, radius_specific=False,
+                              trait_radius_fdr_template=None, clinvar_radius_fdr_template=None,
+                              fdr_strong=0.05, fdr_weak=0.1):
     """
     Standalone replotting entry point: read the two tsvs already produced by
     --explore-nhbds-traits and generate the comparison PDF, optionally
@@ -911,9 +1142,15 @@ def plot_profiles_from_files(trait_tsv, clinvar_tsv, plot_file, nbhd_subset=None
     if clinvar_pvalues_h5 is not None:
         clinvar_value_col = value_col if value_col in df_clinvar.columns else 'mean_betahat'
         report_pvalue_correlation(df_clinvar, clinvar_pvalues_h5, clinvar_value_col, 'ClinVar')
+    if radius_specific and (trait_radius_fdr_template is None or clinvar_radius_fdr_template is None):
+        raise ValueError("--radius-specific requires both --trait-radius-fdr-template and "
+                          "--clinvar-radius-fdr-template.")
     _plot_profiles(df_trait, df_clinvar, plot_file, nbhd_subset=nbhd_subset,
                     value_col=value_col, n_perm=n_perm, annotate=annotate,
-                    norm=norm, abs_corr=abs_corr)
+                    norm=norm, abs_corr=abs_corr, radius_specific=radius_specific,
+                    trait_radius_fdr_template=trait_radius_fdr_template,
+                    clinvar_radius_fdr_template=clinvar_radius_fdr_template,
+                    fdr_strong=fdr_strong, fdr_weak=fdr_weak)
     logger.info(f"Wrote profile comparison plot to {plot_file}")
 
 
@@ -1026,7 +1263,8 @@ def run_explore_nbhds_profile(
         df_clinvar_out['is_significant_clinvar'] = False
 
     col_order = ['trait', 'uniprot_id', 'aa_pos', 'n_betahat', 'mean_betahat', 'mean_betahat_shrunk',
-                 'se_betahat', 'radius', 'cluster', 'discovery_fdr', 'discovery_aa_pos', 'gene_name']
+                 'se_betahat', 'mean_betahat_outside', 'mean_betahat_diff', 'se_betahat_diff',
+                 'radius', 'cluster', 'discovery_fdr', 'discovery_aa_pos', 'gene_name']
 
     trait_col_order = col_order + ['is_significant_discovery', 'is_significant_other_trait']
     df_out = df_out[[c for c in trait_col_order if c in df_out.columns]]
@@ -1121,13 +1359,58 @@ def _main():
                               'applies to its permutation p-value). Ignores '
                               '--abs-corr/--*-pvalues-h5 (not applicable: no '
                               'sign-flipping or p-value report in this mode).')
+    parser.add_argument('--q-diff-mean', action='store_true', default=False,
+                         help='only with --dual: plot mean_betahat_diff (mean '
+                              'betahat inside the neighborhood minus the mean '
+                              'betahat of variants outside it) for the trait '
+                              'panel, instead of --value-col, with its own '
+                              'se_betahat_diff for the CI.')
+    parser.add_argument('--radius-specific', action='store_true', default=False,
+                         help='mark significant neighborhoods using radius-specific '
+                              'FDR files (one per plotted radius, from running the '
+                              'scan at that single fixed radius -- not '
+                              '\'multiple-big\'/\'multiple-small\') instead of the '
+                              'baked-in is_significant_* columns (which reflect a '
+                              'cross-radius combined FDR applied the same way to '
+                              'every radius page). A filled marker means FDR<='
+                              '--fdr-strong at that exact radius; a white-faced '
+                              'marker means --fdr-strong<FDR<=--fdr-weak. Requires '
+                              '--trait-radius-fdr-template and '
+                              '--clinvar-radius-fdr-template.')
+    parser.add_argument('--trait-radius-fdr-template', type=str, default=None,
+                         help='path template (with a {radius} placeholder, e.g. '
+                              '\'results/radius_{radius}/fdr.tsv\') for the '
+                              'single-radius trait FDR file used by --radius-specific '
+                              '(same schema as --fdr-results-file: uniprot_id, '
+                              'cluster, aa_pos, fdr, ...).')
+    parser.add_argument('--clinvar-radius-fdr-template', type=str, default=None,
+                         help='same as --trait-radius-fdr-template but for the '
+                              'single-radius ClinVar FDR file (same schema as '
+                              '--clinvar-fdr-file: uniprot_id, aa_pos, fdr, ...).')
+    parser.add_argument('--fdr-strong', type=float, default=0.05,
+                         help='only with --radius-specific: FDR cutoff for a filled '
+                              'significance marker. Default: 0.05.')
+    parser.add_argument('--fdr-weak', type=float, default=0.1,
+                         help='only with --radius-specific: FDR cutoff for a '
+                              'white-faced ("weak") significance marker (must be '
+                              '> --fdr-strong). Default: 0.1.')
     args = parser.parse_args()
     nbhd_subset = parse_nbhd_subset(args.nbhd_subset)
+    if args.q_diff_mean and not args.dual:
+        raise ValueError("--q-diff-mean is only valid with --dual.")
+    if args.radius_specific and (args.trait_radius_fdr_template is None
+                                  or args.clinvar_radius_fdr_template is None):
+        raise ValueError("--radius-specific requires both --trait-radius-fdr-template "
+                          "and --clinvar-radius-fdr-template.")
     if args.dual:
         norm = args.norm if args.norm is not None else 'none'
         plot_dual_profiles_from_files(args.trait_tsv, args.clinvar_tsv, args.plot_file,
                                        nbhd_subset=nbhd_subset, value_col=args.value_col,
-                                       annotate=not args.no_annotate, norm=norm, n_perm=args.n_perm)
+                                       annotate=not args.no_annotate, norm=norm, n_perm=args.n_perm,
+                                       q_diff_mean=args.q_diff_mean, radius_specific=args.radius_specific,
+                                       trait_radius_fdr_template=args.trait_radius_fdr_template,
+                                       clinvar_radius_fdr_template=args.clinvar_radius_fdr_template,
+                                       fdr_strong=args.fdr_strong, fdr_weak=args.fdr_weak)
     else:
         norm = args.norm if args.norm is not None else 'zscore'
         if norm == 'none':
@@ -1136,7 +1419,11 @@ def _main():
                                   nbhd_subset=nbhd_subset, value_col=args.value_col, n_perm=args.n_perm,
                                   annotate=not args.no_annotate, norm=norm, abs_corr=args.abs_corr,
                                   trait_pvalues_h5=args.trait_pvalues_h5,
-                                  clinvar_pvalues_h5=args.clinvar_pvalues_h5)
+                                  clinvar_pvalues_h5=args.clinvar_pvalues_h5,
+                                  radius_specific=args.radius_specific,
+                                  trait_radius_fdr_template=args.trait_radius_fdr_template,
+                                  clinvar_radius_fdr_template=args.clinvar_radius_fdr_template,
+                                  fdr_strong=args.fdr_strong, fdr_weak=args.fdr_weak)
 
 
 if __name__ == '__main__':
