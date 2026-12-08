@@ -632,7 +632,8 @@ def _scatter_tiered(ax, x, y, strong_mask, weak_mask, marker, color, label_prefi
 
 
 def _plot_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None, value_col='mean_betahat',
-                    n_perm=1000, annotate=True, norm='zscore', abs_corr=False, radius_specific=False,
+                    n_perm=1000, annotate=True, norm='zscore', abs_corr=False,
+                    trait_radius_specific=False, clinvar_radius_specific=False,
                     trait_radius_fdr_template=None, clinvar_radius_fdr_template=None,
                     fdr_strong=0.05, fdr_weak=0.1):
     """
@@ -651,13 +652,17 @@ def _plot_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None, value_col='
     the trait/ratio happen to be coded; the title then reports the
     (now-positive) correlation and notes that the trait was flipped.
 
-    If radius_specific is True, significance markers ignore the baked-in
-    is_significant_discovery/is_significant_other_trait/is_significant_clinvar
-    columns (computed from a cross-radius-combined FDR) and instead use
-    trait_radius_fdr_template/clinvar_radius_fdr_template -- per-radius FDR
-    files (see load_radius_specific_fdr) read fresh for whichever radius is
-    being plotted -- with two tiers: a filled marker for fdr<=fdr_strong, and
-    a white-faced marker for fdr_strong<fdr<=fdr_weak.
+    trait_radius_specific and clinvar_radius_specific are independent: each
+    panel's significance markers ignore the baked-in is_significant_* columns
+    (computed from a cross-radius-combined FDR) and instead use the matching
+    *_radius_fdr_template -- a per-radius FDR file (see
+    load_radius_specific_fdr) read fresh for whichever radius is being
+    plotted -- with two tiers: a filled marker for fdr<=fdr_strong, and a
+    white-faced marker for fdr_strong<fdr<=fdr_weak -- only when that panel's
+    flag is True; the other panel keeps using its baked-in columns if its
+    flag is False. This lets e.g. the trait panel use combined-radius
+    significance while the ClinVar panel uses per-radius significance, or
+    vice versa.
     """
     plt, PdfPages = _import_matplotlib()
     df_trait = _apply_nbhd_subset(df_trait, nbhd_subset, value_col)
@@ -713,7 +718,7 @@ def _plot_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None, value_col='
             x_t = t['aa_pos'].to_numpy()
             ax.plot(x_t, z_t, label=trait_label, color='tab:blue')
 
-            if radius_specific:
+            if trait_radius_specific:
                 disc_cluster = t['cluster'].iloc[0] if 'cluster' in t.columns else None
                 if radius not in trait_fdr_cache:
                     trait_fdr_cache[radius] = load_radius_specific_fdr(trait_radius_fdr_template, radius)
@@ -743,7 +748,7 @@ def _plot_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None, value_col='
                 z_c = _normalize(c[clinvar_value_col].to_numpy(dtype=float), norm)
                 x_c = c['aa_pos'].to_numpy()
                 ax.plot(x_c, z_c, label=f'ClinVar ({clinvar_value_col})', color='tab:red')
-                if radius_specific:
+                if clinvar_radius_specific:
                     if radius not in clinvar_fdr_cache:
                         clinvar_fdr_cache[radius] = load_radius_specific_fdr(clinvar_radius_fdr_template, radius)
                     cv_strong, cv_weak = _clinvar_radius_tier_masks(
@@ -814,7 +819,8 @@ SE_COL_FOR_VALUE = {
 
 def _plot_dual_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None,
                          value_col='mean_betahat', ci_z=1.96, annotate=True, norm='none',
-                         n_perm=1000, q_diff_mean=False, radius_specific=False,
+                         n_perm=1000, q_diff_mean=False,
+                         trait_radius_specific=False, clinvar_radius_specific=False,
                          trait_radius_fdr_template=None, clinvar_radius_fdr_template=None,
                          fdr_strong=0.05, fdr_weak=0.1):
     """
@@ -852,12 +858,14 @@ def _plot_dual_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None,
     outside it) in place of value_col, with its own se_betahat_diff for the
     CI; this overrides value_col entirely for the trait panel.
 
-    If radius_specific is True, significance markers ignore the baked-in
-    is_significant_* columns and instead use trait_radius_fdr_template/
-    clinvar_radius_fdr_template -- per-radius FDR files read fresh for
-    whichever radius is being plotted -- with two tiers: a filled marker for
-    fdr<=fdr_strong, and a white-faced marker for fdr_strong<fdr<=fdr_weak.
-    See _plot_profiles/load_radius_specific_fdr for details.
+    trait_radius_specific and clinvar_radius_specific are independent: each
+    panel's significance markers ignore the baked-in is_significant_*
+    columns and instead use that panel's *_radius_fdr_template -- a
+    per-radius FDR file read fresh for whichever radius is being plotted --
+    with two tiers: a filled marker for fdr<=fdr_strong, and a white-faced
+    marker for fdr_strong<fdr<=fdr_weak -- only when that panel's flag is
+    True; the other panel keeps using its baked-in column if its flag is
+    False. See _plot_profiles/load_radius_specific_fdr for details.
     """
     if norm not in ('none',) and norm not in NORM_METHODS:
         raise ValueError(f"Unknown --norm '{norm}'; choices: 'none', {list(NORM_METHODS)}")
@@ -916,7 +924,7 @@ def _plot_dual_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None,
             ax_trait.fill_between(x_t, lo_t, hi_t, color='tab:blue', alpha=0.2, edgecolor='none',
                                    label=f'{ci_z}-sigma CI')
 
-            if radius_specific:
+            if trait_radius_specific:
                 disc_cluster = t['cluster'].iloc[0] if 'cluster' in t.columns else None
                 if radius not in trait_fdr_cache:
                     trait_fdr_cache[radius] = load_radius_specific_fdr(trait_radius_fdr_template, radius)
@@ -971,7 +979,7 @@ def _plot_dual_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None,
                 ax_clinvar.axhline(ref_line, color='black', lw=0.8, linestyle='--')
                 if norm == 'none':
                     ax_clinvar.set_yscale('log')
-                if radius_specific:
+                if clinvar_radius_specific:
                     if radius not in clinvar_fdr_cache:
                         clinvar_fdr_cache[radius] = load_radius_specific_fdr(clinvar_radius_fdr_template, radius)
                     cv_strong, cv_weak = _clinvar_radius_tier_masks(
@@ -1004,7 +1012,8 @@ def _plot_dual_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None,
 def plot_dual_profiles_from_files(trait_tsv, clinvar_tsv, plot_file, nbhd_subset=None,
                                    value_col='mean_betahat', ci_z=1.96, annotate=True,
                                    norm='none', n_perm=1000, q_diff_mean=False,
-                                   radius_specific=False, trait_radius_fdr_template=None,
+                                   trait_radius_specific=False, clinvar_radius_specific=False,
+                                   trait_radius_fdr_template=None,
                                    clinvar_radius_fdr_template=None, fdr_strong=0.05, fdr_weak=0.1):
     """
     Standalone replotting entry point for the dual-axis (trait/ClinVar) view:
@@ -1012,7 +1021,8 @@ def plot_dual_profiles_from_files(trait_tsv, clinvar_tsv, plot_file, nbhd_subset
     generate the comparison PDF. See _plot_dual_profiles for details,
     including what norm='none'/'zscore'/'minmax'/'robust' does to each
     panel's scale, what q_diff_mean does to the trait panel, and what
-    radius_specific does to significance markers.
+    trait_radius_specific/clinvar_radius_specific do to significance markers
+    (independently, one per panel).
     """
     df_trait = pd.read_csv(trait_tsv, sep='\t')
     df_clinvar = pd.read_csv(clinvar_tsv, sep='\t')
@@ -1024,12 +1034,15 @@ def plot_dual_profiles_from_files(trait_tsv, clinvar_tsv, plot_file, nbhd_subset
     if 'odds_ratio' not in df_clinvar.columns:
         raise ValueError(f"'odds_ratio' not found in {clinvar_tsv}; re-run "
                           f"--explore-nhbds-traits with the updated script to get it.")
-    if radius_specific and (trait_radius_fdr_template is None or clinvar_radius_fdr_template is None):
-        raise ValueError("--radius-specific requires both --trait-radius-fdr-template and "
-                          "--clinvar-radius-fdr-template.")
+    if trait_radius_specific and trait_radius_fdr_template is None:
+        raise ValueError("--trait-radius-specific requires --trait-radius-fdr-template.")
+    if clinvar_radius_specific and clinvar_radius_fdr_template is None:
+        raise ValueError("--clinvar-radius-specific requires --clinvar-radius-fdr-template.")
     _plot_dual_profiles(df_trait, df_clinvar, plot_file, nbhd_subset=nbhd_subset,
                          value_col=value_col, ci_z=ci_z, annotate=annotate, norm=norm,
-                         n_perm=n_perm, q_diff_mean=q_diff_mean, radius_specific=radius_specific,
+                         n_perm=n_perm, q_diff_mean=q_diff_mean,
+                         trait_radius_specific=trait_radius_specific,
+                         clinvar_radius_specific=clinvar_radius_specific,
                          trait_radius_fdr_template=trait_radius_fdr_template,
                          clinvar_radius_fdr_template=clinvar_radius_fdr_template,
                          fdr_strong=fdr_strong, fdr_weak=fdr_weak)
@@ -1105,7 +1118,8 @@ def report_pvalue_correlation(df_profile, pvalues_h5, value_col, series_label):
 def plot_profiles_from_files(trait_tsv, clinvar_tsv, plot_file, nbhd_subset=None,
                               value_col='mean_betahat', n_perm=1000, annotate=True,
                               norm='zscore', abs_corr=False, trait_pvalues_h5=None,
-                              clinvar_pvalues_h5=None, radius_specific=False,
+                              clinvar_pvalues_h5=None,
+                              trait_radius_specific=False, clinvar_radius_specific=False,
                               trait_radius_fdr_template=None, clinvar_radius_fdr_template=None,
                               fdr_strong=0.05, fdr_weak=0.1):
     """
@@ -1142,12 +1156,15 @@ def plot_profiles_from_files(trait_tsv, clinvar_tsv, plot_file, nbhd_subset=None
     if clinvar_pvalues_h5 is not None:
         clinvar_value_col = value_col if value_col in df_clinvar.columns else 'mean_betahat'
         report_pvalue_correlation(df_clinvar, clinvar_pvalues_h5, clinvar_value_col, 'ClinVar')
-    if radius_specific and (trait_radius_fdr_template is None or clinvar_radius_fdr_template is None):
-        raise ValueError("--radius-specific requires both --trait-radius-fdr-template and "
-                          "--clinvar-radius-fdr-template.")
+    if trait_radius_specific and trait_radius_fdr_template is None:
+        raise ValueError("--trait-radius-specific requires --trait-radius-fdr-template.")
+    if clinvar_radius_specific and clinvar_radius_fdr_template is None:
+        raise ValueError("--clinvar-radius-specific requires --clinvar-radius-fdr-template.")
     _plot_profiles(df_trait, df_clinvar, plot_file, nbhd_subset=nbhd_subset,
                     value_col=value_col, n_perm=n_perm, annotate=annotate,
-                    norm=norm, abs_corr=abs_corr, radius_specific=radius_specific,
+                    norm=norm, abs_corr=abs_corr,
+                    trait_radius_specific=trait_radius_specific,
+                    clinvar_radius_specific=clinvar_radius_specific,
                     trait_radius_fdr_template=trait_radius_fdr_template,
                     clinvar_radius_fdr_template=clinvar_radius_fdr_template,
                     fdr_strong=fdr_strong, fdr_weak=fdr_weak)
@@ -1365,49 +1382,63 @@ def _main():
                               'betahat of variants outside it) for the trait '
                               'panel, instead of --value-col, with its own '
                               'se_betahat_diff for the CI.')
-    parser.add_argument('--radius-specific', action='store_true', default=False,
-                         help='mark significant neighborhoods using radius-specific '
-                              'FDR files (one per plotted radius, from running the '
-                              'scan at that single fixed radius -- not '
+    parser.add_argument('--trait-radius-specific', action='store_true', default=False,
+                         help='mark significant trait neighborhoods using a '
+                              'radius-specific FDR file (one per plotted radius, from '
+                              'running the scan at that single fixed radius -- not '
                               '\'multiple-big\'/\'multiple-small\') instead of the '
-                              'baked-in is_significant_* columns (which reflect a '
+                              'baked-in is_significant_discovery/'
+                              'is_significant_other_trait columns (which reflect a '
                               'cross-radius combined FDR applied the same way to '
                               'every radius page). A filled marker means FDR<='
                               '--fdr-strong at that exact radius; a white-faced '
                               'marker means --fdr-strong<FDR<=--fdr-weak. Requires '
-                              '--trait-radius-fdr-template and '
-                              '--clinvar-radius-fdr-template.')
+                              '--trait-radius-fdr-template. Independent of '
+                              '--clinvar-radius-specific, so e.g. the trait panel can '
+                              'use combined-radius significance while the ClinVar '
+                              'panel uses per-radius significance, or vice versa.')
+    parser.add_argument('--clinvar-radius-specific', action='store_true', default=False,
+                         help='same as --trait-radius-specific but for the ClinVar '
+                              'panel\'s is_significant_clinvar column; requires '
+                              '--clinvar-radius-fdr-template. Independent of '
+                              '--trait-radius-specific.')
     parser.add_argument('--trait-radius-fdr-template', type=str, default=None,
                          help='path template (with a {radius} placeholder, e.g. '
                               '\'results/radius_{radius}/fdr.tsv\') for the '
-                              'single-radius trait FDR file used by --radius-specific '
-                              '(same schema as --fdr-results-file: uniprot_id, '
-                              'cluster, aa_pos, fdr, ...).')
+                              'single-radius trait FDR file used by '
+                              '--trait-radius-specific (same schema as '
+                              '--fdr-results-file: uniprot_id, cluster, aa_pos, '
+                              'fdr, ...).')
     parser.add_argument('--clinvar-radius-fdr-template', type=str, default=None,
                          help='same as --trait-radius-fdr-template but for the '
-                              'single-radius ClinVar FDR file (same schema as '
+                              'single-radius ClinVar FDR file used by '
+                              '--clinvar-radius-specific (same schema as '
                               '--clinvar-fdr-file: uniprot_id, aa_pos, fdr, ...).')
     parser.add_argument('--fdr-strong', type=float, default=0.05,
-                         help='only with --radius-specific: FDR cutoff for a filled '
+                         help='only with --trait-radius-specific/'
+                              '--clinvar-radius-specific: FDR cutoff for a filled '
                               'significance marker. Default: 0.05.')
     parser.add_argument('--fdr-weak', type=float, default=0.1,
-                         help='only with --radius-specific: FDR cutoff for a '
+                         help='only with --trait-radius-specific/'
+                              '--clinvar-radius-specific: FDR cutoff for a '
                               'white-faced ("weak") significance marker (must be '
                               '> --fdr-strong). Default: 0.1.')
     args = parser.parse_args()
     nbhd_subset = parse_nbhd_subset(args.nbhd_subset)
     if args.q_diff_mean and not args.dual:
         raise ValueError("--q-diff-mean is only valid with --dual.")
-    if args.radius_specific and (args.trait_radius_fdr_template is None
-                                  or args.clinvar_radius_fdr_template is None):
-        raise ValueError("--radius-specific requires both --trait-radius-fdr-template "
-                          "and --clinvar-radius-fdr-template.")
+    if args.trait_radius_specific and args.trait_radius_fdr_template is None:
+        raise ValueError("--trait-radius-specific requires --trait-radius-fdr-template.")
+    if args.clinvar_radius_specific and args.clinvar_radius_fdr_template is None:
+        raise ValueError("--clinvar-radius-specific requires --clinvar-radius-fdr-template.")
     if args.dual:
         norm = args.norm if args.norm is not None else 'none'
         plot_dual_profiles_from_files(args.trait_tsv, args.clinvar_tsv, args.plot_file,
                                        nbhd_subset=nbhd_subset, value_col=args.value_col,
                                        annotate=not args.no_annotate, norm=norm, n_perm=args.n_perm,
-                                       q_diff_mean=args.q_diff_mean, radius_specific=args.radius_specific,
+                                       q_diff_mean=args.q_diff_mean,
+                                       trait_radius_specific=args.trait_radius_specific,
+                                       clinvar_radius_specific=args.clinvar_radius_specific,
                                        trait_radius_fdr_template=args.trait_radius_fdr_template,
                                        clinvar_radius_fdr_template=args.clinvar_radius_fdr_template,
                                        fdr_strong=args.fdr_strong, fdr_weak=args.fdr_weak)
@@ -1420,7 +1451,8 @@ def _main():
                                   annotate=not args.no_annotate, norm=norm, abs_corr=args.abs_corr,
                                   trait_pvalues_h5=args.trait_pvalues_h5,
                                   clinvar_pvalues_h5=args.clinvar_pvalues_h5,
-                                  radius_specific=args.radius_specific,
+                                  trait_radius_specific=args.trait_radius_specific,
+                                  clinvar_radius_specific=args.clinvar_radius_specific,
                                   trait_radius_fdr_template=args.trait_radius_fdr_template,
                                   clinvar_radius_fdr_template=args.clinvar_radius_fdr_template,
                                   fdr_strong=args.fdr_strong, fdr_weak=args.fdr_weak)
