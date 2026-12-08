@@ -760,9 +760,14 @@ def _plot_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None, value_col='
     whichever radius has the lowest p-value there (regardless of FDR
     significance, using trait_radius_fdr_template), and the radius with the
     most variants (summed n_betahat) assigned to it is the only one plotted.
-    This only affects which radius page(s) are produced for the trait, not
-    ClinVar -- the ClinVar panel is plotted at that same selected radius,
-    with its own significance markers controlled independently by
+    This also suppresses the "other trait" diamond markers in the trait
+    panel (only the discovery-trait dots are drawn), since at a single
+    protein-specific best radius the "which other traits are also
+    significant here" comparison is no longer meaningful the way it is
+    across a fixed multi-radius page sweep. This only affects which radius
+    page(s) are produced and which markers are drawn for the trait -- not
+    ClinVar; the ClinVar panel is plotted at that same selected radius, with
+    its own significance markers controlled independently by
     clinvar_radius_specific as usual. See assign_best_radius_for_protein.
     """
     plt, PdfPages = _import_matplotlib()
@@ -831,9 +836,10 @@ def _plot_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None, value_col='
                 _scatter_tiered(ax, x_t, z_t, disc_strong, disc_weak, 'o', 'tab:blue',
                                  'significant (discovery trait)', zorder=10,
                                  fdr_strong=fdr_strong, fdr_weak=fdr_weak)
-                _scatter_tiered(ax, x_t, z_t, other_strong, other_weak, 'D', 'tab:blue',
-                                 'significant (other trait)', zorder=10,
-                                 fdr_strong=fdr_strong, fdr_weak=fdr_weak)
+                if not trait_best_radius:
+                    _scatter_tiered(ax, x_t, z_t, other_strong, other_weak, 'D', 'tab:blue',
+                                     'significant (other trait)', zorder=10,
+                                     fdr_strong=fdr_strong, fdr_weak=fdr_weak)
             elif 'is_significant_discovery' in t.columns:
                 disc_mask = t['is_significant_discovery'].fillna(False).to_numpy()
                 other_mask = (t['is_significant_other_trait'].fillna(False).to_numpy()
@@ -843,7 +849,7 @@ def _plot_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None, value_col='
                     ax.scatter(x_t[disc_mask], z_t[disc_mask], color='tab:blue', marker='o',
                                s=50, zorder=10, edgecolor='black', linewidth=0.6,
                                label=f'significant (discovery trait, n={int(disc_mask.sum())})')
-                if other_mask.any():
+                if other_mask.any() and not trait_best_radius:
                     ax.scatter(x_t[other_mask], z_t[other_mask], color='tab:blue', marker='D',
                                s=45, zorder=10, edgecolor='black', linewidth=0.6,
                                label=f'significant (other trait, n={int(other_mask.sum())})')
@@ -977,7 +983,9 @@ def _plot_dual_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None,
     whichever radius has the lowest p-value there (regardless of FDR
     significance, using trait_radius_fdr_template), and the radius with the
     most variants (summed n_betahat) assigned to it is the only one plotted.
-    This only affects which radius page is produced for the trait, not
+    This also suppresses the "other trait" diamond markers in the trait
+    panel (only the discovery-trait dots are drawn). This only affects which
+    radius page is produced and which markers are drawn for the trait, not
     ClinVar -- the ClinVar panel is plotted at that same selected radius,
     with its own significance markers controlled independently by
     clinvar_radius_specific as usual. See assign_best_radius_for_protein.
@@ -1051,9 +1059,10 @@ def _plot_dual_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None,
                 _scatter_tiered(ax_trait, x_t, y_t, disc_strong, disc_weak, 'o', 'tab:blue',
                                  'significant (discovery trait)', zorder=10,
                                  fdr_strong=fdr_strong, fdr_weak=fdr_weak)
-                _scatter_tiered(ax_trait, x_t, y_t, other_strong, other_weak, 'D', 'tab:blue',
-                                 'significant (other trait)', zorder=10,
-                                 fdr_strong=fdr_strong, fdr_weak=fdr_weak)
+                if not trait_best_radius:
+                    _scatter_tiered(ax_trait, x_t, y_t, other_strong, other_weak, 'D', 'tab:blue',
+                                     'significant (other trait)', zorder=10,
+                                     fdr_strong=fdr_strong, fdr_weak=fdr_weak)
             elif 'is_significant_discovery' in t.columns:
                 disc_mask = t['is_significant_discovery'].fillna(False).to_numpy()
                 other_mask = (t['is_significant_other_trait'].fillna(False).to_numpy()
@@ -1063,7 +1072,7 @@ def _plot_dual_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None,
                     ax_trait.scatter(x_t[disc_mask], y_t[disc_mask], color='tab:blue', marker='o',
                                       s=50, zorder=10, edgecolor='black', linewidth=0.6,
                                       label=f'significant (discovery trait, n={int(disc_mask.sum())})')
-                if other_mask.any():
+                if other_mask.any() and not trait_best_radius:
                     ax_trait.scatter(x_t[other_mask], y_t[other_mask], color='tab:blue', marker='D',
                                       s=45, zorder=10, edgecolor='black', linewidth=0.6,
                                       label=f'significant (other trait, n={int(other_mask.sum())})')
@@ -1554,9 +1563,11 @@ def _main():
                               '--trait-radius-specific (which must have \'p_value\' '
                               'or \'n_a_tstat\' and \'n_betahat\' columns), and '
                               'requires it even if --trait-radius-specific is off. '
-                              'Does not affect which radius is used for ClinVar '
-                              'significance markers (--clinvar-radius-specific/'
-                              'combined is independent); the ClinVar panel is simply '
+                              'Also suppresses the "other trait" diamond markers in '
+                              'the trait panel, so only discovery-trait dots are '
+                              'drawn. Does not affect which radius is used for '
+                              'ClinVar significance markers (--clinvar-radius-specific'
+                              '/combined is independent); the ClinVar panel is simply '
                               'plotted at the same selected radius.')
     parser.add_argument('--fdr-strong', type=float, default=0.05,
                          help='only with --trait-radius-specific/'
