@@ -584,6 +584,10 @@ def _radius_pvals_for_protein(df_fdr, uid, disc_cluster):
             f"'n_a_tstat') and an 'n_betahat' column in the radius-specific "
             f"trait FDR file; found columns {list(sub.columns)}."
         )
+    # aa_pos can repeat within (uid, disc_cluster) -- e.g. multiple rows from
+    # upstream duplication -- so keep only the lowest-p-value row per aa_pos,
+    # consistent with "assign to the radius with the lowest p-value".
+    sub = sub.sort_values(pval_col).drop_duplicates(subset='aa_pos', keep='first')
     return sub.set_index('aa_pos')[[pval_col, 'n_betahat']].rename(columns={pval_col: 'p_value'})
 
 
