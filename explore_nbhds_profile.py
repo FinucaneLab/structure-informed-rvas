@@ -225,7 +225,15 @@ def compute_betahat_profile(df_mapped_trait, protein, adj_by_radius, shrink_k=5.
     (--q-diff-mean), and its SE from pooling the in- and outside-neighborhood
     variances as if independent (the two groups are a disjoint partition of
     the protein's variants, so this is the usual two-sample-difference SE,
-    not an approximation across overlapping sets).
+    not an approximation across overlapping sets). Also includes
+    mean_betahat_ratio (--q-ratio-mean): mean_betahat / mean_betahat_outside,
+    unshrunk (regularization doesn't make sense for a ratio the way it does
+    for a mean close to 0 -- it would just distort the ratio unpredictably
+    depending on the denominator's sign/magnitude). This ratio is only
+    meaningful when mean_betahat_outside is a nonzero, reasonably-estimated
+    baseline; it is NaN when there are 0 or 1 variants outside the
+    neighborhood, and can be arbitrarily large/unstable when the baseline is
+    near 0 or the numerator/denominator have different signs.
     """
     df_p = df_mapped_trait[df_mapped_trait.uniprot_id == protein]
     if df_p.empty or len(df_p) == 0:
@@ -260,6 +268,7 @@ def compute_betahat_profile(df_mapped_trait, protein, adj_by_radius, shrink_k=5.
             se_out = np.where(n_out > 1, np.sqrt(np.maximum(var_out, 0) / n_out), np.nan)
             mean_diff = mean - mean_out
             se_diff = np.sqrt(se ** 2 + se_out ** 2)
+            mean_ratio = np.where(n_out > 1, mean / mean_out, np.nan)
 
         for i in range(n_res):
             rows.append({
@@ -271,6 +280,7 @@ def compute_betahat_profile(df_mapped_trait, protein, adj_by_radius, shrink_k=5.
                 'mean_betahat_outside': float(mean_out[i]),
                 'mean_betahat_diff': float(mean_diff[i]),
                 'se_betahat_diff': float(se_diff[i]),
+                'mean_betahat_ratio': float(mean_ratio[i]),
                 'radius': radius,
             })
     return rows
@@ -925,12 +935,16 @@ SE_COL_FOR_VALUE = {
     'mean_betahat': 'se_betahat',
     'mean_betahat_shrunk': 'se_betahat',
     'mean_betahat_diff': 'se_betahat_diff',
+    # No closed-form SE for a ratio of means -- se_betahat (the numerator's
+    # own unshrunk SE) would not propagate through the division and could
+    # mislead, so mean_betahat_ratio gets no CI band (falls through to NaN).
+    'mean_betahat_ratio': None,
 }
 
 
 def _plot_dual_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None,
                          value_col='mean_betahat', ci_z=1.96, annotate=True, norm='none',
-                         n_perm=1000, q_diff_mean=False,
+                         n_perm=1000, q_diff_mean=False, q_ratio_mean=False,
                          trait_radius_specific=False, clinvar_radius_specific=False,
                          trait_best_radius=False, discovery_only=False,
                          trait_radius_fdr_template=None, clinvar_radius_fdr_template=None,
@@ -970,6 +984,14 @@ def _plot_dual_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None,
     outside it) in place of value_col, with its own se_betahat_diff for the
     CI; this overrides value_col entirely for the trait panel.
 
+    If q_ratio_mean is True, the trait panel plots mean_betahat_ratio (=
+    mean_betahat in the neighborhood divided by the mean betahat of variants
+    outside it, i.e. enrichment over the protein baseline) in place of
+    value_col; this overrides value_col entirely for the trait panel, and
+    has no CI band (no closed-form SE for a ratio of means; see
+    compute_betahat_profile). q_diff_mean and q_ratio_mean are mutually
+    exclusive.
+
     trait_radius_specific and clinvar_radius_specific are independent: each
     panel's significance markers ignore the baked-in is_significant_*
     columns and instead use that panel's *_radius_fdr_template -- a
@@ -995,8 +1017,12 @@ def _plot_dual_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None,
     """
     if norm not in ('none',) and norm not in NORM_METHODS:
         raise ValueError(f"Unknown --norm '{norm}'; choices: 'none', {list(NORM_METHODS)}")
+    if q_diff_mean and q_ratio_mean:
+        raise ValueError("q_diff_mean and q_ratio_mean are mutually exclusive.")
     if q_diff_mean:
         value_col = 'mean_betahat_diff'
+    elif q_ratio_mean:
+        value_col = 'mean_betahat_ratio'
     se_col = SE_COL_FOR_VALUE.get(value_col, 'se_betahat')
     plt, PdfPages = _import_matplotlib()
     df_trait = _apply_nbhd_subset(df_trait, nbhd_subset, value_col, extra_cols=(se_col,))
@@ -1141,7 +1167,7 @@ def _plot_dual_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None,
 
 def plot_dual_profiles_from_files(trait_tsv, clinvar_tsv, plot_file, nbhd_subset=None,
                                    value_col='mean_betahat', ci_z=1.96, annotate=True,
-                                   norm='none', n_perm=1000, q_diff_mean=False,
+                                   norm='none', n_perm=1000, q_diff_mean=False, q_ratio_mean=False,
                                    trait_radius_specific=False, clinvar_radius_specific=False,
                                    trait_best_radius=False, discovery_only=False,
                                    trait_radius_fdr_template=None,
@@ -1151,14 +1177,21 @@ def plot_dual_profiles_from_files(trait_tsv, clinvar_tsv, plot_file, nbhd_subset
     read the two tsvs already produced by --explore-nhbds-traits and
     generate the comparison PDF. See _plot_dual_profiles for details,
     including what norm='none'/'zscore'/'minmax'/'robust' does to each
-    panel's scale, what q_diff_mean does to the trait panel, what
-    trait_radius_specific/clinvar_radius_specific do to significance markers
-    (independently, one per panel), and what trait_best_radius does to which
-    radius page(s) get plotted for the trait (ClinVar is unaffected).
+    panel's scale, what q_diff_mean/q_ratio_mean (mutually exclusive) do to
+    the trait panel, what trait_radius_specific/clinvar_radius_specific do to
+    significance markers (independently, one per panel), and what
+    trait_best_radius does to which radius page(s) get plotted for the trait
+    (ClinVar is unaffected).
     """
     df_trait = pd.read_csv(trait_tsv, sep='\t')
     df_clinvar = pd.read_csv(clinvar_tsv, sep='\t')
-    effective_value_col = 'mean_betahat_diff' if q_diff_mean else value_col
+    if q_diff_mean and q_ratio_mean:
+        raise ValueError("--q-diff-mean and --q-ratio-mean are mutually exclusive.")
+    effective_value_col = (
+        'mean_betahat_diff' if q_diff_mean else
+        'mean_betahat_ratio' if q_ratio_mean else
+        value_col
+    )
     if effective_value_col not in df_trait.columns:
         raise ValueError(f"'{effective_value_col}' not found in {trait_tsv}; re-run "
                           f"--explore-nhbds-traits with the updated script to get it "
@@ -1174,7 +1207,7 @@ def plot_dual_profiles_from_files(trait_tsv, clinvar_tsv, plot_file, nbhd_subset
         raise ValueError("--trait-best-radius requires --trait-radius-fdr-template.")
     _plot_dual_profiles(df_trait, df_clinvar, plot_file, nbhd_subset=nbhd_subset,
                          value_col=value_col, ci_z=ci_z, annotate=annotate, norm=norm,
-                         n_perm=n_perm, q_diff_mean=q_diff_mean,
+                         n_perm=n_perm, q_diff_mean=q_diff_mean, q_ratio_mean=q_ratio_mean,
                          trait_radius_specific=trait_radius_specific,
                          clinvar_radius_specific=clinvar_radius_specific,
                          trait_best_radius=trait_best_radius, discovery_only=discovery_only,
@@ -1522,7 +1555,18 @@ def _main():
                               'betahat inside the neighborhood minus the mean '
                               'betahat of variants outside it) for the trait '
                               'panel, instead of --value-col, with its own '
-                              'se_betahat_diff for the CI.')
+                              'se_betahat_diff for the CI. Mutually exclusive with '
+                              '--q-ratio-mean.')
+    parser.add_argument('--q-ratio-mean', action='store_true', default=False,
+                         help='only with --dual: plot mean_betahat_ratio (mean '
+                              'betahat inside the neighborhood divided by the mean '
+                              'betahat of variants outside it -- enrichment over the '
+                              'protein baseline) for the trait panel, instead of '
+                              '--value-col. Unlike mean_betahat/mean_betahat_shrunk, '
+                              'this uses the UNshrunk mean (regularization does not '
+                              'make sense for a ratio) and has no CI band (no '
+                              'closed-form SE for a ratio of means). Mutually '
+                              'exclusive with --q-diff-mean.')
     parser.add_argument('--trait-radius-specific', action='store_true', default=False,
                          help='mark significant trait neighborhoods using a '
                               'radius-specific FDR file (one per plotted radius, from '
@@ -1590,8 +1634,10 @@ def _main():
                               '> --fdr-strong). Default: 0.1.')
     args = parser.parse_args()
     nbhd_subset = parse_nbhd_subset(args.nbhd_subset)
-    if args.q_diff_mean and not args.dual:
-        raise ValueError("--q-diff-mean is only valid with --dual.")
+    if (args.q_diff_mean or args.q_ratio_mean) and not args.dual:
+        raise ValueError("--q-diff-mean/--q-ratio-mean are only valid with --dual.")
+    if args.q_diff_mean and args.q_ratio_mean:
+        raise ValueError("--q-diff-mean and --q-ratio-mean are mutually exclusive.")
     if args.trait_radius_specific and args.trait_radius_fdr_template is None:
         raise ValueError("--trait-radius-specific requires --trait-radius-fdr-template.")
     if args.clinvar_radius_specific and args.clinvar_radius_fdr_template is None:
@@ -1603,7 +1649,7 @@ def _main():
         plot_dual_profiles_from_files(args.trait_tsv, args.clinvar_tsv, args.plot_file,
                                        nbhd_subset=nbhd_subset, value_col=args.value_col,
                                        annotate=not args.no_annotate, norm=norm, n_perm=args.n_perm,
-                                       q_diff_mean=args.q_diff_mean,
+                                       q_diff_mean=args.q_diff_mean, q_ratio_mean=args.q_ratio_mean,
                                        trait_radius_specific=args.trait_radius_specific,
                                        clinvar_radius_specific=args.clinvar_radius_specific,
                                        trait_best_radius=args.trait_best_radius, discovery_only=args.discovery_only,
