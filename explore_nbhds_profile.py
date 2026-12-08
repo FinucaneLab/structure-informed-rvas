@@ -562,6 +562,92 @@ def load_radius_specific_fdr(fdr_template, radius):
     return df
 
 
+def _radius_pvals_for_protein(df_fdr, uid, disc_cluster):
+    """
+    From one radius's already-loaded radius-specific trait FDR dataframe (see
+    load_radius_specific_fdr), return a per-aa_pos DataFrame with columns
+    'p_value' and 'n_betahat' for uid's discovery cluster only, or None if
+    there's no usable data for this protein/radius. The p-value column is
+    'p_value' if present, else 'n_a_tstat' (the raw stat column, which IS a
+    p-value when the scan was run with method='pval' -- see
+    report_pvalue_correlation/load_pvalues_h5 for the analogous h5 case).
+    """
+    if df_fdr is None or 'cluster' not in df_fdr.columns:
+        return None
+    sub = df_fdr[(df_fdr['uniprot_id'] == uid) & (df_fdr['cluster'] == str(disc_cluster))]
+    if len(sub) == 0:
+        return None
+    pval_col = next((c for c in ('p_value', 'n_a_tstat') if c in sub.columns), None)
+    if pval_col is None or 'n_betahat' not in sub.columns:
+        raise ValueError(
+            f"--trait-best-radius requires a p-value column ('p_value' or "
+            f"'n_a_tstat') and an 'n_betahat' column in the radius-specific "
+            f"trait FDR file; found columns {list(sub.columns)}."
+        )
+    return sub.set_index('aa_pos')[[pval_col, 'n_betahat']].rename(columns={pval_col: 'p_value'})
+
+
+def assign_best_radius_for_protein(trait_radius_fdr_template, uid, radii, disc_cluster, fdr_cache):
+    """
+    For one protein's discovery trait, assign each neighborhood (aa_pos) to
+    whichever radius in `radii` gives the lowest p-value there (regardless of
+    FDR significance), using the per-radius trait FDR files (see
+    load_radius_specific_fdr), reading/caching any radius not already in
+    fdr_cache. Returns the radius with the largest total n_betahat summed
+    over the neighborhoods assigned to it -- i.e. the radius that "explains"
+    (has the most variants behind) the protein's discovery signal -- or None
+    if no usable radius-specific data is found for this protein at all.
+    """
+    per_radius = {}
+    for radius in radii:
+        if radius not in fdr_cache:
+            fdr_cache[radius] = load_radius_specific_fdr(trait_radius_fdr_template, radius)
+        sub = _radius_pvals_for_protein(fdr_cache[radius], uid, disc_cluster)
+        if sub is not None:
+            per_radius[radius] = sub
+
+    if not per_radius:
+        return None
+
+    all_positions = sorted(set().union(*(df.index for df in per_radius.values())))
+    votes = {radius: 0.0 for radius in per_radius}
+    for pos in all_positions:
+        best_radius, best_p, best_n = None, np.inf, 0.0
+        for radius, df in per_radius.items():
+            if pos in df.index:
+                p = df.loc[pos, 'p_value']
+                if p < best_p:
+                    best_p, best_radius, best_n = p, radius, df.loc[pos, 'n_betahat']
+        if best_radius is not None:
+            votes[best_radius] += best_n
+
+    return max(votes, key=votes.get)
+
+
+def _restrict_combos_to_best_radius(combos, df_trait, trait_radius_fdr_template, fdr_cache):
+    """
+    Restrict combos (columns uniprot_id, radius, trait) to a single row per
+    protein: the radius assign_best_radius_for_protein selects for that
+    protein's discovery trait. Proteins with no usable radius-specific data
+    are dropped (logged warning) rather than falling back to plotting every
+    radius for them.
+    """
+    keep_rows = []
+    for protein, grp in combos.groupby('uniprot_id'):
+        disc_cluster = (df_trait.loc[df_trait.uniprot_id == protein, 'cluster'].iloc[0]
+                         if 'cluster' in df_trait.columns else None)
+        best_radius = assign_best_radius_for_protein(
+            trait_radius_fdr_template, protein, grp['radius'].tolist(), disc_cluster, fdr_cache)
+        if best_radius is None:
+            logger.warning(f"{protein}: no usable radius-specific trait data for "
+                            f"--trait-best-radius; skipping.")
+            continue
+        keep_rows.append(grp[grp['radius'] == best_radius])
+    if not keep_rows:
+        return combos.iloc[0:0]
+    return pd.concat(keep_rows, ignore_index=True)
+
+
 def _trait_radius_tier_masks(df_fdr, uid, aa_pos_array, disc_cluster, fdr_strong=0.05, fdr_weak=0.1):
     """
     From a radius-specific trait FDR dataframe (see load_radius_specific_fdr),
@@ -634,6 +720,7 @@ def _scatter_tiered(ax, x, y, strong_mask, weak_mask, marker, color, label_prefi
 def _plot_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None, value_col='mean_betahat',
                     n_perm=1000, annotate=True, norm='zscore', abs_corr=False,
                     trait_radius_specific=False, clinvar_radius_specific=False,
+                    trait_best_radius=False,
                     trait_radius_fdr_template=None, clinvar_radius_fdr_template=None,
                     fdr_strong=0.05, fdr_weak=0.1):
     """
@@ -663,6 +750,16 @@ def _plot_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None, value_col='
     flag is False. This lets e.g. the trait panel use combined-radius
     significance while the ClinVar panel uses per-radius significance, or
     vice versa.
+
+    If trait_best_radius is True, each protein is restricted to a single
+    page: for its discovery trait, every neighborhood (aa_pos) is assigned to
+    whichever radius has the lowest p-value there (regardless of FDR
+    significance, using trait_radius_fdr_template), and the radius with the
+    most variants (summed n_betahat) assigned to it is the only one plotted.
+    This only affects which radius page(s) are produced for the trait, not
+    ClinVar -- the ClinVar panel is plotted at that same selected radius,
+    with its own significance markers controlled independently by
+    clinvar_radius_specific as usual. See assign_best_radius_for_protein.
     """
     plt, PdfPages = _import_matplotlib()
     df_trait = _apply_nbhd_subset(df_trait, nbhd_subset, value_col)
@@ -673,6 +770,9 @@ def _plot_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None, value_col='
     clinvar_fdr_cache = {}
     with PdfPages(pdf_path) as pdf:
         combos = df_trait[['uniprot_id', 'radius', 'trait']].drop_duplicates()
+        if trait_best_radius:
+            combos = _restrict_combos_to_best_radius(
+                combos, df_trait, trait_radius_fdr_template, trait_fdr_cache)
         for _, combo in combos.iterrows():
             protein, radius, trait = combo['uniprot_id'], combo['radius'], combo['trait']
 
@@ -821,6 +921,7 @@ def _plot_dual_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None,
                          value_col='mean_betahat', ci_z=1.96, annotate=True, norm='none',
                          n_perm=1000, q_diff_mean=False,
                          trait_radius_specific=False, clinvar_radius_specific=False,
+                         trait_best_radius=False,
                          trait_radius_fdr_template=None, clinvar_radius_fdr_template=None,
                          fdr_strong=0.05, fdr_weak=0.1):
     """
@@ -866,6 +967,16 @@ def _plot_dual_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None,
     marker for fdr_strong<fdr<=fdr_weak -- only when that panel's flag is
     True; the other panel keeps using its baked-in column if its flag is
     False. See _plot_profiles/load_radius_specific_fdr for details.
+
+    If trait_best_radius is True, each protein is restricted to a single
+    page: for its discovery trait, every neighborhood (aa_pos) is assigned to
+    whichever radius has the lowest p-value there (regardless of FDR
+    significance, using trait_radius_fdr_template), and the radius with the
+    most variants (summed n_betahat) assigned to it is the only one plotted.
+    This only affects which radius page is produced for the trait, not
+    ClinVar -- the ClinVar panel is plotted at that same selected radius,
+    with its own significance markers controlled independently by
+    clinvar_radius_specific as usual. See assign_best_radius_for_protein.
     """
     if norm not in ('none',) and norm not in NORM_METHODS:
         raise ValueError(f"Unknown --norm '{norm}'; choices: 'none', {list(NORM_METHODS)}")
@@ -881,6 +992,9 @@ def _plot_dual_profiles(df_trait, df_clinvar, pdf_path, nbhd_subset=None,
     clinvar_fdr_cache = {}
     with PdfPages(pdf_path) as pdf:
         combos = df_trait[['uniprot_id', 'radius', 'trait']].drop_duplicates()
+        if trait_best_radius:
+            combos = _restrict_combos_to_best_radius(
+                combos, df_trait, trait_radius_fdr_template, trait_fdr_cache)
         for _, combo in combos.iterrows():
             protein, radius, trait = combo['uniprot_id'], combo['radius'], combo['trait']
 
@@ -1013,6 +1127,7 @@ def plot_dual_profiles_from_files(trait_tsv, clinvar_tsv, plot_file, nbhd_subset
                                    value_col='mean_betahat', ci_z=1.96, annotate=True,
                                    norm='none', n_perm=1000, q_diff_mean=False,
                                    trait_radius_specific=False, clinvar_radius_specific=False,
+                                   trait_best_radius=False,
                                    trait_radius_fdr_template=None,
                                    clinvar_radius_fdr_template=None, fdr_strong=0.05, fdr_weak=0.1):
     """
@@ -1020,9 +1135,10 @@ def plot_dual_profiles_from_files(trait_tsv, clinvar_tsv, plot_file, nbhd_subset
     read the two tsvs already produced by --explore-nhbds-traits and
     generate the comparison PDF. See _plot_dual_profiles for details,
     including what norm='none'/'zscore'/'minmax'/'robust' does to each
-    panel's scale, what q_diff_mean does to the trait panel, and what
+    panel's scale, what q_diff_mean does to the trait panel, what
     trait_radius_specific/clinvar_radius_specific do to significance markers
-    (independently, one per panel).
+    (independently, one per panel), and what trait_best_radius does to which
+    radius page(s) get plotted for the trait (ClinVar is unaffected).
     """
     df_trait = pd.read_csv(trait_tsv, sep='\t')
     df_clinvar = pd.read_csv(clinvar_tsv, sep='\t')
@@ -1038,11 +1154,14 @@ def plot_dual_profiles_from_files(trait_tsv, clinvar_tsv, plot_file, nbhd_subset
         raise ValueError("--trait-radius-specific requires --trait-radius-fdr-template.")
     if clinvar_radius_specific and clinvar_radius_fdr_template is None:
         raise ValueError("--clinvar-radius-specific requires --clinvar-radius-fdr-template.")
+    if trait_best_radius and trait_radius_fdr_template is None:
+        raise ValueError("--trait-best-radius requires --trait-radius-fdr-template.")
     _plot_dual_profiles(df_trait, df_clinvar, plot_file, nbhd_subset=nbhd_subset,
                          value_col=value_col, ci_z=ci_z, annotate=annotate, norm=norm,
                          n_perm=n_perm, q_diff_mean=q_diff_mean,
                          trait_radius_specific=trait_radius_specific,
                          clinvar_radius_specific=clinvar_radius_specific,
+                         trait_best_radius=trait_best_radius,
                          trait_radius_fdr_template=trait_radius_fdr_template,
                          clinvar_radius_fdr_template=clinvar_radius_fdr_template,
                          fdr_strong=fdr_strong, fdr_weak=fdr_weak)
@@ -1120,6 +1239,7 @@ def plot_profiles_from_files(trait_tsv, clinvar_tsv, plot_file, nbhd_subset=None
                               norm='zscore', abs_corr=False, trait_pvalues_h5=None,
                               clinvar_pvalues_h5=None,
                               trait_radius_specific=False, clinvar_radius_specific=False,
+                              trait_best_radius=False,
                               trait_radius_fdr_template=None, clinvar_radius_fdr_template=None,
                               fdr_strong=0.05, fdr_weak=0.1):
     """
@@ -1144,7 +1264,9 @@ def plot_profiles_from_files(trait_tsv, clinvar_tsv, plot_file, nbhd_subset=None
     q_scan_test.py with method='pval'), prints to stdout, per protein, the
     Spearman correlation between |value_col| and -log10(p_value) -- a way to
     check how well a given --shrink-k/--value-col/--norm choice tracks
-    significance (see report_pvalue_correlation).
+    significance (see report_pvalue_correlation). trait_best_radius restricts
+    each protein to a single, data-selected radius page for the trait (see
+    _plot_profiles/assign_best_radius_for_protein); ClinVar is unaffected.
     """
     df_trait = pd.read_csv(trait_tsv, sep='\t')
     df_clinvar = pd.read_csv(clinvar_tsv, sep='\t')
@@ -1160,11 +1282,14 @@ def plot_profiles_from_files(trait_tsv, clinvar_tsv, plot_file, nbhd_subset=None
         raise ValueError("--trait-radius-specific requires --trait-radius-fdr-template.")
     if clinvar_radius_specific and clinvar_radius_fdr_template is None:
         raise ValueError("--clinvar-radius-specific requires --clinvar-radius-fdr-template.")
+    if trait_best_radius and trait_radius_fdr_template is None:
+        raise ValueError("--trait-best-radius requires --trait-radius-fdr-template.")
     _plot_profiles(df_trait, df_clinvar, plot_file, nbhd_subset=nbhd_subset,
                     value_col=value_col, n_perm=n_perm, annotate=annotate,
                     norm=norm, abs_corr=abs_corr,
                     trait_radius_specific=trait_radius_specific,
                     clinvar_radius_specific=clinvar_radius_specific,
+                    trait_best_radius=trait_best_radius,
                     trait_radius_fdr_template=trait_radius_fdr_template,
                     clinvar_radius_fdr_template=clinvar_radius_fdr_template,
                     fdr_strong=fdr_strong, fdr_weak=fdr_weak)
@@ -1414,6 +1539,21 @@ def _main():
                               'single-radius ClinVar FDR file used by '
                               '--clinvar-radius-specific (same schema as '
                               '--clinvar-fdr-file: uniprot_id, aa_pos, fdr, ...).')
+    parser.add_argument('--trait-best-radius', action='store_true', default=False,
+                         help='restrict each protein to a single radius page for the '
+                              'trait: for its discovery trait, assign every '
+                              'neighborhood (aa_pos) to whichever radius has the '
+                              'lowest p-value there (regardless of FDR significance), '
+                              'then plot only the radius with the most variants '
+                              '(summed n_betahat) assigned to it. Uses the same '
+                              '--trait-radius-fdr-template files as '
+                              '--trait-radius-specific (which must have \'p_value\' '
+                              'or \'n_a_tstat\' and \'n_betahat\' columns), and '
+                              'requires it even if --trait-radius-specific is off. '
+                              'Does not affect which radius is used for ClinVar '
+                              'significance markers (--clinvar-radius-specific/'
+                              'combined is independent); the ClinVar panel is simply '
+                              'plotted at the same selected radius.')
     parser.add_argument('--fdr-strong', type=float, default=0.05,
                          help='only with --trait-radius-specific/'
                               '--clinvar-radius-specific: FDR cutoff for a filled '
@@ -1431,6 +1571,8 @@ def _main():
         raise ValueError("--trait-radius-specific requires --trait-radius-fdr-template.")
     if args.clinvar_radius_specific and args.clinvar_radius_fdr_template is None:
         raise ValueError("--clinvar-radius-specific requires --clinvar-radius-fdr-template.")
+    if args.trait_best_radius and args.trait_radius_fdr_template is None:
+        raise ValueError("--trait-best-radius requires --trait-radius-fdr-template.")
     if args.dual:
         norm = args.norm if args.norm is not None else 'none'
         plot_dual_profiles_from_files(args.trait_tsv, args.clinvar_tsv, args.plot_file,
@@ -1439,6 +1581,7 @@ def _main():
                                        q_diff_mean=args.q_diff_mean,
                                        trait_radius_specific=args.trait_radius_specific,
                                        clinvar_radius_specific=args.clinvar_radius_specific,
+                                       trait_best_radius=args.trait_best_radius,
                                        trait_radius_fdr_template=args.trait_radius_fdr_template,
                                        clinvar_radius_fdr_template=args.clinvar_radius_fdr_template,
                                        fdr_strong=args.fdr_strong, fdr_weak=args.fdr_weak)
@@ -1453,6 +1596,7 @@ def _main():
                                   clinvar_pvalues_h5=args.clinvar_pvalues_h5,
                                   trait_radius_specific=args.trait_radius_specific,
                                   clinvar_radius_specific=args.clinvar_radius_specific,
+                                  trait_best_radius=args.trait_best_radius,
                                   trait_radius_fdr_template=args.trait_radius_fdr_template,
                                   clinvar_radius_fdr_template=args.clinvar_radius_fdr_template,
                                   fdr_strong=args.fdr_strong, fdr_weak=args.fdr_weak)
