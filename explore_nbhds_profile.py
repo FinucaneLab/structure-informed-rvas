@@ -1455,7 +1455,7 @@ def run_explore_nbhds_profile(
 
     col_order = ['trait', 'uniprot_id', 'aa_pos', 'n_betahat', 'mean_betahat', 'mean_betahat_shrunk',
                  'se_betahat', 'mean_betahat_outside', 'mean_betahat_diff', 'se_betahat_diff',
-                 'radius', 'cluster', 'discovery_fdr', 'discovery_aa_pos', 'gene_name']
+                 'mean_betahat_ratio', 'radius', 'cluster', 'discovery_fdr', 'discovery_aa_pos', 'gene_name']
 
     trait_col_order = col_order + ['is_significant_discovery', 'is_significant_other_trait']
     df_out = df_out[[c for c in trait_col_order if c in df_out.columns]]
