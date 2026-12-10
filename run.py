@@ -36,6 +36,7 @@ def map_and_filter_rvas(
         ac_filter,
         dont_remove_common,
         include_lcr,
+        include_vntr,
         stratum_col,
         mu_col=None,
         mu_file=None,
@@ -116,6 +117,22 @@ def map_and_filter_rvas(
                 df_rvas = df_rvas[~df_rvas.index.isin(lcr_index)]
                 df_rvas = df_rvas.reset_index()
                 _track('Remove variants in low complexity regions', df_rvas)
+                
+        if not include_vntr:
+            vntr_path = f'{reference_dir}/vntr_positions_uniprot.tsv'
+            if not os.path.exists(vntr_path):
+                logger.warning(
+                    f"VNTR positions file not found at {vntr_path}. "
+                    "Skipping VNTR filter. To suppress this warning, pass --include-vntr."
+                )
+            else:
+                keys = ['uniprot_id', 'aa_pos']
+                df_vntr = pd.read_csv(vntr_path, sep='\t', usecols=keys)
+                vntr_index = df_vntr.set_index(keys).index
+                df_rvas = df_rvas.set_index(keys)
+                df_rvas = df_rvas[~df_rvas.index.isin(vntr_index)]
+                df_rvas = df_rvas.reset_index()
+                _track('Remove variants in VNTRs', df_rvas)
 
     # Load FDR filter if provided
 
@@ -792,7 +809,7 @@ if __name__ == '__main__':
         help='''
         Path to an already-mapped RVAS dataframe (TSV) produced by a previous run with
         --save-df-rvas. Skips map_to_protein and all variant-level filters (AC, common
-        variants, LCR); df_filter is still processed if --df-filter is provided (for FDR).
+        variants, LCR, VNTR); df_filter is still processed if --df-filter is provided (for FDR).
         '''
     )
     parser.add_argument(
@@ -841,6 +858,12 @@ if __name__ == '__main__':
         action='store_true',
         default=False,
         help='include variants in low complexity regions (LCRs); by default LCR positions are excluded',
+    )
+    parser.add_argument(
+            '--include-vntr',
+        action='store_true',
+        default=False,
+        help='include variants in variable number tandem repeats (VNTRs); by default VNTR positions are excluded',
     )
     parser.add_argument(
         '--uniprot-id',
@@ -1182,6 +1205,7 @@ if __name__ == '__main__':
         args.ac_filter,
         args.dont_remove_common,
         args.include_lcr,
+        args.include_vntr,
         args.stratum_col,
         args.mu_col,
         args.mu_file,
