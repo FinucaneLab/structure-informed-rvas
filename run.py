@@ -61,7 +61,6 @@ def map_and_filter_rvas(
             ac_case_col,
             ac_control_col,
             reference_dir,
-            uniprot_id,
             genome_build,
             stratum_col=stratum_col,
             mu_col=mu_col,
