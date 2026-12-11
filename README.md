@@ -21,6 +21,7 @@ working-directory/
 │   ├── all_missense_variants_gr38.h5
 │   ├── common_variants_uniprot.tsv
 │   ├── lcr_positions_uniprot.tsv
+│   ├── vntr_positions_uniprot.tsv
 │   ├── protein_sequence_guide.tsv
 │   ├── pae_files/
 │   ├── pdb_files/

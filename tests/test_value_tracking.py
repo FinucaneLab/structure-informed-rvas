@@ -71,6 +71,8 @@ def make_reference_dir(root):
         .to_csv(os.path.join(ref, 'common_variants_uniprot.tsv'), sep='\t', index=False)
     pd.DataFrame({'uniprot_id': ['P2'], 'aa_pos': [5]}) \
         .to_csv(os.path.join(ref, 'lcr_positions_uniprot.tsv'), sep='\t', index=False)
+    pd.DataFrame({'uniprot_id': ['P2'], 'aa_pos': [6]}) \
+        .to_csv(os.path.join(ref, 'vntr_positions_uniprot.tsv'), sep='\t', index=False)
     return ref
 
 
@@ -142,9 +144,9 @@ def test_map_and_filter_funnel():
                 'input.tsv', None, 'Variant ID', 'ac_case', 'ac_control', ref,
                 'P1,P2', 'hg38', None, 100, False, False, None)
     assert_funnel(lines, ['Remove variants with AC >= 100', 'common in gnomAD',
-                          'low complexity', 'Restrict to requested proteins'])
-    # Removed: P1:99 (AC), P1:10 (common), P2:5 (LCR), P3 (not requested).
-    assert lines[-1][1]['prots'] == 2 and lines[-1][1]['vars'] == len(df) == 9
+                          'low complexity', 'VNTRs', 'Restrict to requested proteins'])
+    # Removed: P1:99 (AC), P1:10 (common), P2:5 (LCR), P2:6 (VNTR), P3 (not requested).
+    assert lines[-1][1]['prots'] == 2 and lines[-1][1]['vars'] == len(df) == 8
 
 
 def test_map_to_protein_logs_input_and_join():
