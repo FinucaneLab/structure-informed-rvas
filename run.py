@@ -36,11 +36,11 @@ def map_and_filter_rvas(
         ac_filter,
         dont_remove_common,
         include_lcr,
-        include_vntr,
         stratum_col,
         mu_col=None,
         mu_file=None,
         delimiter='\t',
+        include_vntr=False,
 ):
     mutation_rate_mode = (mu_col is not None) or (mu_file is not None)
 
@@ -116,7 +116,7 @@ def map_and_filter_rvas(
                 df_rvas = df_rvas[~df_rvas.index.isin(lcr_index)]
                 df_rvas = df_rvas.reset_index()
                 _track('Remove variants in low complexity regions', df_rvas)
-                
+
         if not include_vntr:
             vntr_path = f'{reference_dir}/vntr_positions_uniprot.tsv'
             if not os.path.exists(vntr_path):
@@ -859,7 +859,7 @@ if __name__ == '__main__':
         help='include variants in low complexity regions (LCRs); by default LCR positions are excluded',
     )
     parser.add_argument(
-            '--include-vntr',
+        '--include-vntr',
         action='store_true',
         default=False,
         help='include variants in variable number tandem repeats (VNTRs); by default VNTR positions are excluded',
@@ -1204,10 +1204,10 @@ if __name__ == '__main__':
         args.ac_filter,
         args.dont_remove_common,
         args.include_lcr,
-        args.include_vntr,
         args.stratum_col,
         args.mu_col,
         args.mu_file,
+        include_vntr=args.include_vntr,
     )
 
     if (
