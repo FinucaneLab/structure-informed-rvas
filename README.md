@@ -33,7 +33,7 @@ working-directory/
 ```
 To set this up:
 
-1. Download sir-data.tar.gz [here](https://www.dropbox.com/scl/fi/83t5e8u33refxp1rin2sv/sir-data.tar.gz?rlkey=ect07qn4dmp6ewhnrp7jyymej&st=u6elrcjj&dl=0) or `wget -O sir-data.tar.gz "https://www.dropbox.com/scl/fi/83t5e8u33refxp1rin2sv/sir-data.tar.gz?rlkey=ect07qn4dmp6ewhnrp7jyymej&st=u6elrcjj&dl=1"`
+1. Download sir-data.tar.gz [here](https://www.dropbox.com/scl/fi/y8ije4jombrrw6h7apsa5/sir-data.tar.gz?rlkey=jhd2s24zfbcvb05r6rk1ugwlv&st=abk9324t&dl=0) or `wget -O sir-data.tar.gz "https://www.dropbox.com/scl/fi/y8ije4jombrrw6h7apsa5/sir-data.tar.gz?rlkey=jhd2s24zfbcvb05r6rk1ugwlv&st=abk9324t&dl=0"`
 2. Move sir-data.tar.gz to your working directory
 3. Extract it: `tar -xzf sir-data.tar.gz`
 4. (Optional) Remove the archive: `rm sir-data.tar.gz`
